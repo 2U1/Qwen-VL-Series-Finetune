@@ -21,16 +21,24 @@ def step(rank, model_type, zero3):
     if zero3:
         import deepspeed
         from deepspeed.utils import safe_get_full_grad
+        from train.setup_model import _register_zero3_external_parameters
 
         device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
         model = model.to(device)
+        _register_zero3_external_parameters(model)
         config = {
             "train_micro_batch_size_per_gpu": 1, "gradient_accumulation_steps": 1,
-            "zero_optimization": {"stage": 3, "stage3_gather_16bit_weights_on_model_save": True},
+            # Tiny LoRA embeddings and conv1d weights would otherwise stay unsharded.
+            "zero_optimization": {"stage": 3, "stage3_param_persistence_threshold": 0},
             "bf16": {"enabled": True}, "zero_allow_untested_optimizer": True,
         }
         optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3)
         engine, *_ = deepspeed.initialize(model=model, optimizer=optimizer, config=config)
+        # GRPO with ds3_gather_for_generation=False calls generate on the unwrapped model.
+        prompt = {k: v.to(device) for k, v in image_batch().items()}
+        tokens = model.eval().generate(**prompt, min_new_tokens=2, max_new_tokens=2, use_cache=True, synced_gpus=True)
+        assert tokens.size(1) == prompt["input_ids"].size(1) + 2
+        model.train()
     else:
         device = torch.device("cpu")
         engine = DistributedDataParallel(model)

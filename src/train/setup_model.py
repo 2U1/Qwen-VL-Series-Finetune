@@ -120,6 +120,24 @@ def add_adapters(model, args, *, classification=False):
     return wrapped
 
 
+def _register_zero3_external_parameters(model):
+    from deepspeed import zero
+    from peft.tuners.lora.layer import Embedding
+
+    # These layers read child parameters without calling the child module.
+    # ZeRO-3 must gather them for the parent, including during sharded generation.
+    for module in model.modules():
+        if isinstance(module, Embedding):
+            for weights in (module.lora_embedding_A, module.lora_embedding_B):
+                for weight in weights.values():
+                    zero.register_external_parameter(module, weight)
+        # Qwen3.5 and Qwen4 pass conv1d.weight directly to the linear attention kernel.
+        conv = getattr(module, "conv1d", None)
+        if isinstance(conv, torch.nn.Conv1d):
+            for weight in conv.parameters():
+                zero.register_external_parameter(module, weight)
+
+
 def setup_model(model_args, data_args, args, task):
     # Transformers 5.26 otherwise requests extra Hub kernels from every
     # rank, even for local checkpoints and TRL's reference model. Installed
@@ -197,4 +215,8 @@ def setup_model(model_args, data_args, args, task):
     if task == "dpo" and not args.lora_enable and not args.precompute_ref_log_probs:
         ref_model = load_qwen_vl_generation_model(model_id, **kwargs).eval()
         set_training_cache(ref_model, False)
+    if is_deepspeed_zero3_enabled():
+        _register_zero3_external_parameters(model)
+        if ref_model is not None:
+            _register_zero3_external_parameters(ref_model)
     return model, processor, ref_model
