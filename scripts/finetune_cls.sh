@@ -49,4 +49,4 @@ deepspeed src/train/train_cls.py \
     --report_to tensorboard \
     --lazy_preprocess True \
     --save_strategy "epoch" \
-    --dataloader_num_workers 4
+    --dataloader_num_workers 4 "$@"

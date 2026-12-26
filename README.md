@@ -13,9 +13,8 @@ Fine-tune Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5, Qwen3.6, Qwen3.8 and [Qwen4](
 
 ## Update
 
-- Added Qwen4, template-aware reasoning history, and distributed vision LoRA checks on the shared Transformers 5.26 stack.
-
-- [2026/05/18] 🔥**Upgrade to `liger_kernel==0.8.0`.**
+- [2026/12/26] 🔥**Support Qwen4, template-aware reasoning history, and distributed vision LoRA checks on the shared Transformers 5.26 stack.**
+- [2026/05/18] Upgrade to `liger_kernel==0.8.0`.
 - [2026/03/07] 🔥**Supports reasoning mode training for Qwen3-VL and Qwen3.5**
 - [2026/03/07] 🔥**Supports Qwen3.5 Series.**
 - [2026/03/07] Supports Qwen3-VL classification
@@ -68,14 +67,14 @@ python -m pip check
 
 Alternatively, `conda env create -f environment.yaml` installs the same requirements. Activate it with `conda activate train`.
 
-| Component | Version | Purpose |
-| --- | --- | --- |
-| PyTorch / Triton | 2.8.0 / 3.4.0 | CUDA training |
-| Transformers | 5.26.0 | Native multimodal models, including `qwen4_moe` |
-| PEFT / Accelerate / DeepSpeed | 0.22.0 / 1.16.0 / 0.20.4 | Adapters and distributed training |
-| [TRL](https://pypi.org/project/trl/0.26.2/) | 0.26.2 | Pinned for multimodal DPO, GRPO and the Liger loss interface |
-| [Liger Kernel](https://pypi.org/project/liger-kernel/0.8.7/) | 0.8.7 | Optional optimized operations on supported architectures |
-| [Flash Linear Attention](https://pypi.org/project/flash-linear-attention/0.5.2/) | 0.5.2 | Gated DeltaNet on compatible GPUs |
+| Component                                                                        | Version                  | Purpose                                                      |
+| -------------------------------------------------------------------------------- | ------------------------ | ------------------------------------------------------------ |
+| PyTorch / Triton                                                                 | 2.8.0 / 3.4.0            | CUDA training                                                |
+| Transformers                                                                     | 5.26.0                   | Native multimodal models, including `qwen4_moe`              |
+| PEFT / Accelerate / DeepSpeed                                                    | 0.22.0 / 1.16.0 / 0.20.4 | Adapters and distributed training                            |
+| [TRL](https://pypi.org/project/trl/0.26.2/)                                      | 0.26.2                   | Pinned for multimodal DPO, GRPO and the Liger loss interface |
+| [Liger Kernel](https://pypi.org/project/liger-kernel/0.8.7/)                     | 0.8.7                    | Optional optimized operations on supported architectures     |
+| [Flash Linear Attention](https://pypi.org/project/flash-linear-attention/0.5.2/) | 0.5.2                    | Gated DeltaNet on compatible GPUs                            |
 
 Flash Attention 2 is optional. For Qwen2-VL, Qwen2.5-VL and Qwen3-VL, install it after PyTorch with `python -m pip install flash-attn --no-build-isolation` or set `--disable_flash_attn2 True` to use SDPA. The Qwen3.5 family and Qwen4 select SDPA automatically for full attention. Linear attention uses a separate kernel. Transformers can fall back to PyTorch on unsupported devices. A `causal_conv1d` fallback warning concerns a separate optional convolution kernel.
 
@@ -83,15 +82,15 @@ Flash Attention 2 is optional. For Qwen2-VL, Qwen2.5-VL and Qwen3-VL, install it
 
 Set your model, paths, GPU count, batch size and output directory in the example you use. The effective batch size for SFT is `per_device_train_batch_size × number of GPUs × gradient_accumulation_steps`. Use one output directory per experiment. Existing `checkpoint-*` directories trigger automatic resume.
 
-| Goal | Command | What trains in the example |
-| --- | --- | --- |
-| Full SFT | `bash scripts/finetune.sh` | Language, vision and merger |
-| Language LoRA | `bash scripts/finetune_lora.sh` | Language adapters plus full vision and merger weights |
-| Language and vision LoRA | `bash scripts/finetune_lora_vision.sh` | Adapters on both towers and the merger |
-| Video SFT | `bash scripts/finetune_video.sh` | Full model, sampled video frames |
-| DPO | `bash scripts/finetune_dpo.sh` | Preference pairs |
-| GRPO | `bash scripts/finetune_grpo.sh` | Vision and merger, with a frozen language model |
-| Classification | `bash scripts/finetune_cls.sh` | Vision, merger and classification head |
+| Goal                     | Command                                | What trains in the example                            |
+| ------------------------ | -------------------------------------- | ----------------------------------------------------- |
+| Full SFT                 | `bash scripts/finetune.sh`             | Language, vision and merger                           |
+| Language LoRA            | `bash scripts/finetune_lora.sh`        | Language adapters plus full vision and merger weights |
+| Language and vision LoRA | `bash scripts/finetune_lora_vision.sh` | Adapters on both towers and the merger                |
+| Video SFT                | `bash scripts/finetune_video.sh`       | Full model, sampled video frames                      |
+| DPO                      | `bash scripts/finetune_dpo.sh`         | Preference pairs                                      |
+| GRPO                     | `bash scripts/finetune_grpo.sh`        | Vision and merger, with a frozen language model       |
+| Classification           | `bash scripts/finetune_cls.sh`         | Vision, merger and classification head                |
 
 ### Qwen4
 
@@ -118,23 +117,26 @@ Use a JSON array. Relative media paths resolve against `--image_folder`. Use one
   {
     "image": ["left.png", "right.png"],
     "conversations": [
-      {"from": "human", "value": "Left <image>\nRight <image>\nWhich one is brighter?"},
-      {"from": "gpt", "value": "The left image."},
-      {"from": "human", "value": "What color is the sky there?"},
-      {"from": "gpt", "value": "Blue."}
+      {
+        "from": "human",
+        "value": "Left <image>\nRight <image>\nWhich one is brighter?"
+      },
+      { "from": "gpt", "value": "The left image." },
+      { "from": "human", "value": "What color is the sky there?" },
+      { "from": "gpt", "value": "Blue." }
     ]
   },
   {
     "video": "clip.mp4",
     "conversations": [
-      {"from": "human", "value": "<video>\nWhat happens at the end?"},
-      {"from": "gpt", "value": "The train stops."}
+      { "from": "human", "value": "<video>\nWhat happens at the end?" },
+      { "from": "gpt", "value": "The train stops." }
     ]
   },
   {
     "conversations": [
-      {"from": "human", "value": "What is 2 + 3?"},
-      {"from": "gpt", "value": "5"}
+      { "from": "human", "value": "What is 2 + 3?" },
+      { "from": "gpt", "value": "5" }
     ]
   }
 ]
@@ -163,8 +165,8 @@ Set `--dpo_loss sigmoid` and tune `--beta`. With ZeRO-2 or a single device, `--p
 
 ```json
 [
-  {"image": "station.jpg", "prompt": "Is a vehicle visible?", "label": "A"},
-  {"video": "park.mp4", "prompt": "Is a vehicle visible?", "label": "B"}
+  { "image": "station.jpg", "prompt": "Is a vehicle visible?", "label": "A" },
+  { "video": "park.mp4", "prompt": "Is a vehicle visible?", "label": "B" }
 ]
 ```
 
@@ -178,10 +180,14 @@ Use `--enable_reasoning True` to read an assistant's `reasoning` or `reasoning_c
 [
   {
     "conversations": [
-      {"from": "human", "value": "What is 3 times 4?"},
-      {"from": "gpt", "reasoning": "Three groups of four make twelve.", "value": "12"},
-      {"from": "human", "value": "Add 1."},
-      {"from": "gpt", "reasoning": "12 + 1 = 13.", "value": "13"}
+      { "from": "human", "value": "What is 3 times 4?" },
+      {
+        "from": "gpt",
+        "reasoning": "Three groups of four make twelve.",
+        "value": "12"
+      },
+      { "from": "human", "value": "Add 1." },
+      { "from": "gpt", "reasoning": "12 + 1 = 13.", "value": "13" }
     ]
   }
 ]
@@ -189,14 +195,14 @@ Use `--enable_reasoning True` to read an assistant's `reasoning` or `reasoning_c
 
 `--preserve_thinking` controls **earlier** assistant traces. Omit it to follow the checkpoint. In the example, the first answer stays in the context whichever policy is used. Its reasoning only appears in the input and SFT labels if the template keeps it. The last trace is never included in the GRPO prompt. The inference template should use the same settings.
 
-| Checkpoint | Structured reasoning | Earlier traces by default | Overrides |
-| --- | --- | --- | --- |
-| Qwen2-VL, Qwen2.5-VL, Qwen3-VL Instruct | Disabled | — | Leave `--enable_reasoning False` |
-| [Qwen3-VL Thinking](https://huggingface.co/Qwen/Qwen3-VL-4B-Thinking) | Required per assistant turn when enabled | Removed | No preservation switch |
-| [Qwen3.5](https://huggingface.co/Qwen/Qwen3.5-0.8B/blob/main/chat_template.jinja) | Optional | Removed | No preservation switch in the original template |
-| [Qwen3.6](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/main/chat_template.jinja) | Optional | Removed | `--preserve_thinking True` |
-| [Qwen3.8](https://huggingface.co/Qwen/Qwen3.8-27B) | Optional | Kept | `--preserve_thinking False`, `--reasoning_effort low/medium/xhigh` |
-| [Qwen4](https://huggingface.co/Qwen/Qwen4-35B-A3B) | Optional | Kept | `--preserve_thinking False`, `--reasoning_effort low/high/xhigh` |
+| Checkpoint                                                                           | Structured reasoning                     | Earlier traces by default | Overrides                                                          |
+| ------------------------------------------------------------------------------------ | ---------------------------------------- | ------------------------- | ------------------------------------------------------------------ |
+| Qwen2-VL, Qwen2.5-VL, Qwen3-VL Instruct                                              | Disabled                                 | —                         | Leave `--enable_reasoning False`                                   |
+| [Qwen3-VL Thinking](https://huggingface.co/Qwen/Qwen3-VL-4B-Thinking)                | Required per assistant turn when enabled | Removed                   | No preservation switch                                             |
+| [Qwen3.5](https://huggingface.co/Qwen/Qwen3.5-0.8B/blob/main/chat_template.jinja)    | Optional                                 | Removed                   | No preservation switch in the original template                    |
+| [Qwen3.6](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/main/chat_template.jinja) | Optional                                 | Removed                   | `--preserve_thinking True`                                         |
+| [Qwen3.8](https://huggingface.co/Qwen/Qwen3.8-27B)                                   | Optional                                 | Kept                      | `--preserve_thinking False`, `--reasoning_effort low/medium/xhigh` |
+| [Qwen4](https://huggingface.co/Qwen/Qwen4-35B-A3B)                                   | Optional                                 | Kept                      | `--preserve_thinking False`, `--reasoning_effort low/high/xhigh`   |
 
 Qwen3.6 and Qwen3.8 use Qwen3.5 model types. Their templates determine the history policy and effort instructions. Choose one effort value. An absent trace on the final assistant turn selects the non-thinking prompt for optional-reasoning checkpoints. Keep `--enable_reasoning False` for datasets without structured traces. Unsupported preservation and effort requests raise an error.
 
@@ -264,13 +270,13 @@ See the [test guide](tests/README.md) for offline checks, sample data preparatio
 
 ## Troubleshooting
 
-| Symptom | What to check |
-| --- | --- |
-| No vision gradients | Test a batch with an image or video. Check `visual.blocks.0.attn.qkv.lora_B` after backward. A newly initialized LoRA A can have a zero gradient on the first step. ZeRO partitions gradients, so use `safe_get_full_grad` collectively. |
-| ZeRO-3 recomputation reports a shape of `[0]` | Remove overrides that force non-reentrant checkpointing. Reproduce with the two-rank test above. Try `scripts/zero2.json` if the model fits and isolate Liger with `--use_liger_kernel False`. |
-| Visual token count mismatch | Match file order and placeholders in user turns, then check the expanded length. Keep the checkpoint's original processor files. |
-| Slow training or OOM | Inspect expanded lengths, reduce the microbatch and visual budget, and check kernel warnings. CPU offload trades GPU memory for host memory and transfers. |
-| cuDNN symbol errors | Check whether `LD_LIBRARY_PATH` loads an incompatible system cuDNN ahead of the PyTorch package. |
+| Symptom                                       | What to check                                                                                                                                                                                                                            |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| No vision gradients                           | Test a batch with an image or video. Check `visual.blocks.0.attn.qkv.lora_B` after backward. A newly initialized LoRA A can have a zero gradient on the first step. ZeRO partitions gradients, so use `safe_get_full_grad` collectively. |
+| ZeRO-3 recomputation reports a shape of `[0]` | Remove overrides that force non-reentrant checkpointing. Reproduce with the two-rank test above. Try `scripts/zero2.json` if the model fits and isolate Liger with `--use_liger_kernel False`.                                           |
+| Visual token count mismatch                   | Match file order and placeholders in user turns, then check the expanded length. Keep the checkpoint's original processor files.                                                                                                         |
+| Slow training or OOM                          | Inspect expanded lengths, reduce the microbatch and visual budget, and check kernel warnings. CPU offload trades GPU memory for host memory and transfers.                                                                               |
+| cuDNN symbol errors                           | Check whether `LD_LIBRARY_PATH` loads an incompatible system cuDNN ahead of the PyTorch package.                                                                                                                                         |
 
 ## License
 

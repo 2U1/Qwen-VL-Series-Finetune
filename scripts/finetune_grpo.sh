@@ -50,4 +50,4 @@ deepspeed src/train/train_grpo.py \
     --lazy_preprocess True \
     --save_strategy "epoch" \
     --save_total_limit 10 \
-    --dataloader_num_workers 4
+    --dataloader_num_workers 4 "$@"

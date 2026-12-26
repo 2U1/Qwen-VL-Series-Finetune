@@ -9,17 +9,25 @@ from params import CLSArguments, DPOArguments, DataArguments, GRPOArguments, Mod
 
 
 @pytest.mark.parametrize("script", sorted(Path("scripts").glob("finetune*.sh")))
-def test_training_script_arguments(script):
+@pytest.mark.parametrize("config", [None, "scripts/zero2.json"])
+def test_training_script_arguments(script, config):
+    extra = ["example.json", "images"] if script.stem == "finetune_qwen4" else []
+    if config:
+        extra.extend(["--deepspeed", config, "--optim", "adamw_torch_fused"])
     # Capture expanded arguments, including bash arithmetic and quoted LoRA exclusions.
     command = r'''deepspeed() { printf '%s\0' "$@"; }
-source "$1" example.json images'''
-    argv = subprocess.check_output(["bash", "-c", command, "test", str(script)]).decode().split("\0")[:-1]
+script=$1
+shift
+source "$script" "$@"'''
+    argv = subprocess.check_output(["bash", "-c", command, "test", str(script), *extra]).decode().split("\0")[:-1]
     task = Path(argv[0]).stem.removeprefix("train_")
     cls = {"sft": TrainingArguments, "cls": CLSArguments, "dpo": DPOArguments, "grpo": GRPOArguments}[task]
     parser = HfArgumentParser((ModelArguments, DataArguments, cls))
     # argparse validates the fields and types. Dataclass post-init would start the distributed runtime.
     args = parser.parse_args(argv[1:])
     assert Path(args.deepspeed).exists()
+    if config:
+        assert args.deepspeed == config and args.optim == "adamw_torch_fused"
     assert args.gradient_accumulation_steps >= 1
     if task == "grpo":
         steps = args.steps_per_generation or args.gradient_accumulation_steps

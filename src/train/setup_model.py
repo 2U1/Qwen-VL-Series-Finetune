@@ -2,6 +2,7 @@
 
 import ast
 import logging
+import os
 
 import torch
 from peft import LoraConfig, TaskType, get_peft_model, prepare_model_for_kbit_training
@@ -120,6 +121,10 @@ def add_adapters(model, args, *, classification=False):
 
 
 def setup_model(model_args, data_args, args, task):
+    # Transformers 5.26 otherwise requests extra Hub kernels from every
+    # rank, even for local checkpoints and TRL's reference model. Installed
+    # FLA and Liger still work. Respect an explicit USE_HUB_KERNELS opt-in.
+    os.environ.setdefault("USE_HUB_KERNELS", "NO")
     if data_args.nframes is not None and data_args.fps is not None:
         raise ValueError("Specify either nframes or fps.")
     if args.lora_enable and not args.freeze_llm:

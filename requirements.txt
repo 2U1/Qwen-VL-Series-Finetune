@@ -14,13 +14,13 @@ cycler==0.12.1
 datasets==5.2.0
 debugpy==1.8.14
 decorator==5.2.1
-decord==0.6.0
+# Video uses torchvision + PyAV. Decord is optional on platforms with a compatible wheel.
 deepspeed==0.20.4
 docker-pycreds==0.4.0
 einops==0.8.1
 exceptiongroup==1.2.2
 executing==2.2.0
-filelock==3.13.1
+filelock==4.7.0
 flash-linear-attention[cuda]==0.5.2
 fonttools==4.59.2
 gitdb==4.0.12
