@@ -1,9 +1,7 @@
 import argparse
 import json
-import re
 from pathlib import Path
 
-import torch
 from safetensors import safe_open
 
 from utils import get_model_name_from_path, load_pretrained_model
@@ -17,68 +15,34 @@ def _base_checkpoint_shards(base_path: Path):
     return sorted(base_path.glob("model*.safetensors"))
 
 
-def _to_model_key(key, conversion_mapping):
-    """Rename a checkpoint key the way `from_pretrained` would."""
-    for pattern, replacement in conversion_mapping.items():
-        renamed = re.sub(pattern, replacement, key)
-        if renamed != key:
-            return renamed
-    return key
-
-
 def collect_base_only_tensors(model_base, model):
-    """Tensors that exist in the base checkpoint but not in the instantiated model.
+    """Preserve ignored multi-token prediction heads when merging a local base.
 
-    Qwen3.5 ships a multi-token-prediction head (`mtp.*`, 15 tensors). It is listed in
-    `Qwen3_5PreTrainedModel._keys_to_ignore_on_load_unexpected`, so it is dropped on load
-    and never becomes a submodule. `save_pretrained` can only write what the module holds,
-    which means a merged checkpoint loses those tensors permanently and stops being a
-    drop-in replacement for the base model. Carry them over.
-
-    `_checkpoint_conversion_mapping` has to be applied first. Qwen2-VL and Qwen2.5-VL keep
-    their published checkpoints in the pre-refactor layout (`visual.*`, `model.*`) and
-    transformers renames them on load, so a naive key comparison would classify the whole
-    checkpoint as "missing from the model" and copy a second, unmerged, stale-layout copy
-    of every weight into the output.
+    Transformers unpacks experts and PLE shards on save. Comparing on-disk
+    keys with model.state_dict() would recopy the original, untrained tensors
+    and could put the entire expert bank in host RAM twice.
     """
+    if model.config.model_type not in {"qwen3_5", "qwen3_5_moe", "qwen4_moe"}:
+        return {}
     base_path = Path(model_base)
     if not base_path.is_dir():
         print(f"Note: '{model_base}' is not a local directory; skipping the base-only weight check.")
         return {}
 
-    shards = _base_checkpoint_shards(base_path)
-    if not shards:
-        print(f"Note: no safetensors shards found under {base_path}; skipping the base-only weight check.")
-        return {}
-
-    model_keys = set(model.state_dict())
-    conversion_mapping = getattr(type(model), "_checkpoint_conversion_mapping", None) or {}
-
     extra = {}
-    total = 0
-    for shard in shards:
+    for shard in _base_checkpoint_shards(base_path):
         with safe_open(shard, framework="pt", device="cpu") as handle:
             for key in handle.keys():
-                total += 1
-                if _to_model_key(key, conversion_mapping) not in model_keys:
+                if key.startswith("mtp."):
                     extra[key] = handle.get_tensor(key)
-
-    # Belt and braces: a genuinely extra head is a handful of tensors. If a large slice of
-    # the checkpoint looks unaccounted for, the key layouts do not line up for some reason
-    # this function does not know about -- keep the old behaviour rather than write a
-    # checkpoint with two copies of everything.
-    if extra and len(extra) > total // 4:
-        print(f"Warning: {len(extra)} of {total} base tensors have no counterpart in the model, "
-              f"which does not look like an extra head. Skipping the base-only weight copy.")
-        return {}
-
     return extra
 
 
 def merge_lora(args):
     model_name = get_model_name_from_path(args.model_path)
     processor, model = load_pretrained_model(model_path=args.model_path, model_base=args.model_base,
-                                             model_name=model_name, device_map='cpu')
+                                             model_name=model_name, device_map='cpu',
+                                             trust_remote_code=args.trust_remote_code)
 
     state_dict = model.state_dict()
     base_only = collect_base_only_tensors(args.model_base, model)
@@ -105,6 +69,7 @@ if __name__ == "__main__":
     parser.add_argument("--model-path", type=str, required=True)
     parser.add_argument("--model-base", type=str, required=True)
     parser.add_argument("--save-model-path", type=str, required=True)
+    parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--safe-serialization", action='store_true')
 
     args = parser.parse_args()

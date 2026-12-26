@@ -1,3 +1,6 @@
+import os
+from pathlib import Path
+
 import transformers
 import torch
 import logging
@@ -63,7 +66,7 @@ def patch_deepspeed_zero3_peft_hooks():
     return _patch_peft_auxiliary_wrapper_for_zero3(AuxiliaryTrainingWrapper)
 
 
-def maybe_zero_3(param, ignore_status=False, name=None, device=torch.device('cpu')):
+def maybe_zero_3(param, ignore_status=False, name=None, device=torch.device('cpu'), *, save=True):
     if type(device) is str:
         device = torch.device(device)
     if hasattr(param, "ds_id"):
@@ -74,16 +77,21 @@ def maybe_zero_3(param, ignore_status=False, name=None, device=torch.device('cpu
             if not ignore_status:
                 logging.warning(f"{name}: param.ds_status != ZeroParamStatus.NOT_AVAILABLE: {param.ds_status}")
         with zero.GatheredParameters([param]):
-            param = param.data.detach()
-    else:
-        param = param.detach()
-    if device == param.device:
-        return param.clone()
-    else:
-        return param.to(device)
+            return param.detach().to(device, copy=True) if save else None
+    return param.detach().to(device, copy=True) if save else None
+
+
+def _gather_parameters(params, save):
+    result = {}
+    for name, param in params.items():
+        value = maybe_zero_3(param, ignore_status=True, save=save)
+        if save:
+            result[name] = value
+    return result
+
 
 # Borrowed from peft.utils.get_peft_model_state_dict
-def get_peft_state_maybe_zero_3(named_params, bias):
+def get_peft_state_maybe_zero_3(named_params, bias, *, save=True):
     named_params = list(named_params)
     if bias == "none":
         to_return = {k: t for k, t in named_params if "lora_" in k}
@@ -98,6 +106,7 @@ def get_peft_state_maybe_zero_3(named_params, bias):
                 to_return[k] = t
                 bias_name = k.split("lora_")[0] + "bias"
                 lora_bias_names.add(bias_name)
+                lora_bias_names.add(k.split("lora_")[0] + "base_layer.bias")
             elif "bias" in k:
                 maybe_lora_bias[k] = t
         for bias_name, tensor in maybe_lora_bias.items():
@@ -112,11 +121,10 @@ def get_peft_state_maybe_zero_3(named_params, bias):
     to_return.update({
         k: t for k, t in named_params if "modules_to_save" in k
     })
-    to_return = {k: maybe_zero_3(v, ignore_status=True) for k, v in to_return.items()}
-    return to_return
+    return _gather_parameters(to_return, save)
 
 
-def get_peft_state_non_lora_maybe_zero_3(named_params, require_grad_only=True):
+def get_peft_state_non_lora_maybe_zero_3(named_params, require_grad_only=True, *, save=True):
     to_return = {
         k: t
         for k, t in named_params
@@ -124,8 +132,7 @@ def get_peft_state_non_lora_maybe_zero_3(named_params, require_grad_only=True):
     }
     if require_grad_only:
         to_return = {k: t for k, t in to_return.items() if t.requires_grad}
-    to_return = {k: maybe_zero_3(v, ignore_status=True) for k, v in to_return.items()}
-    return to_return
+    return _gather_parameters(to_return, save)
 
 def safe_save_model_for_hf_trainer(trainer: transformers.Trainer,
                                    output_dir: str):
@@ -145,3 +152,80 @@ def safe_save_model_for_hf_trainer(trainer: transformers.Trainer,
         del state_dict
         trainer._save(output_dir, state_dict=cpu_state_dict)  # noqa
         trainer.model.config.save_pretrained(output_dir)
+
+
+class AdapterCheckpointMixin:
+    """Keep fully trained modules alongside PEFT weights on save and resume."""
+
+    def _save(self, output_dir=None, state_dict=None):
+        super()._save(output_dir, state_dict=state_dict)
+        if not self.args.lora_enable or not self.args.should_save:
+            return
+        destination = Path(output_dir or self.args.output_dir)
+        # DeepSpeed has already consolidated the trainable parameters on the
+        # writer. Reuse those weights without another all-rank ZeRO gather.
+        extras = {}
+        for name, param in self.model.named_parameters():
+            if not param.requires_grad or "lora_" in name or "modules_to_save" in name:
+                continue
+            if state_dict is None:
+                extras[name] = param.detach().cpu()
+            elif state_dict:
+                extras[name] = state_dict[name]
+        self.model.config.save_pretrained(destination)
+        torch.save(extras, destination / "non_lora_state_dict.bin")
+
+    def _restore_extra_weights(self, checkpoint):
+        # DeepSpeed and FSDP restore their own sharded checkpoints.
+        if not self.args.lora_enable or self.is_deepspeed_enabled or self.is_fsdp_enabled:
+            return
+        path = Path(checkpoint) / "non_lora_state_dict.bin"
+        if path.is_file():
+            extras = torch.load(path, map_location="cpu", weights_only=True)
+            result = self.model.load_state_dict(extras, strict=False)
+            if result.unexpected_keys:
+                raise ValueError(f"Unexpected non-LoRA checkpoint weights: {result.unexpected_keys[:8]}")
+
+    def _load_from_checkpoint(self, resume_from_checkpoint, model=None):
+        super()._load_from_checkpoint(resume_from_checkpoint, model=model)
+        self._restore_extra_weights(resume_from_checkpoint)
+
+    def _load_best_model(self):
+        super()._load_best_model()
+        self._restore_extra_weights(self.state.best_model_checkpoint)
+
+
+def set_training_cache(model, enabled):
+    # On composite configs only setting the outer attribute leaves the text cache active.
+    model.config.use_cache = enabled
+    model.config.text_config.use_cache = enabled
+
+
+def train_and_save(trainer):
+    """Save adapters from the trainer's actual model, including TRL wrappers."""
+    from transformers.trainer_utils import get_last_checkpoint
+
+    args = trainer.args
+    output_dir = args.output_dir
+    resume = args.resume_from_checkpoint
+    if not resume and os.path.isdir(output_dir):
+        resume = get_last_checkpoint(output_dir)
+    trainer.train(resume_from_checkpoint=resume)
+    trainer.save_state()
+    model = trainer.model
+    set_training_cache(model, True)
+
+    if not args.lora_enable:
+        if args.bits in (4, 8) and getattr(model, "_hf_peft_config_loaded", False):
+            model._hf_peft_config_loaded = False
+        safe_save_model_for_hf_trainer(trainer, output_dir)
+        return
+
+    # ZeRO gathers are collective. Only the saving rank should keep CPU copies.
+    state = get_peft_state_maybe_zero_3(model.named_parameters(), args.lora_bias, save=args.should_save)
+    extras = get_peft_state_non_lora_maybe_zero_3(model.named_parameters(), save=args.should_save)
+    if args.should_save:
+        model.config.save_pretrained(output_dir)
+        model.save_pretrained(output_dir, state_dict=state)
+        trainer.processing_class.save_pretrained(output_dir)
+        torch.save(extras, os.path.join(output_dir, "non_lora_state_dict.bin"))

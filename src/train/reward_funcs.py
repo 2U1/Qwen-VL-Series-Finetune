@@ -20,7 +20,7 @@ def accuracy_reward(completions, assistant, **kwargs):
 
         try:
             gold_parsed = parse(sol, extraction_mode="first_match")
-        except Exception as e:
+        except Exception:
             gold_parsed = []
 
         if len(gold_parsed) != 0:

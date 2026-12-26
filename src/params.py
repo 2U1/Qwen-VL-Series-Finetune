@@ -1,3 +1,4 @@
+import sys
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -11,7 +12,7 @@ import transformers.training_args as _ta
 if not hasattr(_ta, "ParallelismConfig"):
     _ta.ParallelismConfig = _PC
 
-from transformers import TrainingArguments as HFTrainingArguments
+from transformers import HfArgumentParser, TrainingArguments as HFTrainingArguments
 from trl import DPOConfig as DPOConfigTRL
 from trl import GRPOConfig as GRPOConfigTRL
 
@@ -19,6 +20,7 @@ from trl import GRPOConfig as GRPOConfigTRL
 @dataclass
 class ModelArguments:
     model_id: Optional[str] = field(default="Qwen/Qwen2-VL-7B-Instruct")
+    trust_remote_code: bool = False
 
 
 @dataclass
@@ -151,6 +153,8 @@ class TrainingArguments(HFTrainingArguments):
     num_lora_modules: int = -1
     use_liger_kernel: bool = True
 
+    assistant_only_logits: bool = True
+
     # Generation-based evaluation settings
     generation_max_new_tokens: int = field(
         default=512,
@@ -203,7 +207,7 @@ class DPOArguments(DPOConfigTRL):
     merger_lr: Optional[float] = None
     lora_namespan_exclude: str = field(default=None, metadata={"help": "List of namespan to exclude for LoRA"})
     num_lora_modules: int = -1
-    use_liger_loss: bool = True
+    use_liger_loss: Optional[bool] = None
     beta: float = field(
         default=0.1,
         metadata={"help": "The beta value for DPO."}
@@ -270,13 +274,13 @@ class GRPOArguments(GRPOConfigTRL):
     repetition_penalty: float = 1.0
     max_completion_length: int = 256
     max_prompt_length: int = 512
-    use_liger_loss: bool = True
+    use_liger_loss: Optional[bool] = None
     liger_grpo_loss_type: Optional[str] = field(
         default=None,
         metadata={
             "help": (
-                "Override the Liger GRPO loss variant when --use_liger_loss is True. "
-                "liger-kernel 0.8.0 supports: 'grpo', 'bnpo', 'dr_grpo', 'dapo' (default), "
+                "Override the Liger GRPO loss variant when --use_liger_kernel is True. "
+                "liger-kernel 0.8.7 supports 'grpo', 'bnpo', 'dr_grpo', 'dapo' (default), "
                 "'cispo', 'sapo', 'luspo'. When None, the underlying LigerFusedLinearGRPOLoss "
                 "default is used. Note: 'dr_grpo' also requires --max_completion_length."
             )
@@ -295,6 +299,9 @@ class DataArguments:
     eval_image_folder: Optional[str] = field(
         default=None, metadata={"help": "Path to the evaluation image data."}
     )
+    label_map_path: Optional[str] = field(
+        default=None, metadata={"help": "Optional classification JSON mapping from labels to zero-based class IDs."}
+    )
     lazy_preprocess: bool = False
     image_folder: Optional[str] = field(default=None)
     image_min_pixels: Optional[int] = field(default=3136)
@@ -305,11 +312,17 @@ class DataArguments:
     image_resized_height: int = field(default=None)
     video_resized_width: int = field(default=None)
     video_resized_height: int = field(default=None)
-    fps: Optional[int] = field(default=None, metadata={"help": "Frames per second for video data."})
+    fps: Optional[float] = field(default=None, metadata={"help": "Frames per second for video data."})
     nframes: Optional[int] = field(default=None, metadata={"help": "Number of frames for video data."})
     enable_reasoning: bool = field(
         default=False,
         metadata={"help": "Enable reasoning-field parsing and model-specific <think> prompt formatting when supported."},
+    )
+    preserve_thinking: Optional[bool] = field(
+        default=None, metadata={"help": "Keep past assistant reasoning when supported. Defaults to the model template."}
+    )
+    reasoning_effort: Optional[str] = field(
+        default=None, metadata={"help": "Optional effort for samples with reasoning on Qwen3.8 or Qwen4."}
     )
     preserve_media_token_whitespace: bool = field(
         default=False,
@@ -320,3 +333,14 @@ class DataArguments:
                     "'Image 1: <image>\\nImage 2: <image>\\n\\nTask: ...')."
         },
     )
+
+
+def parse_training_args(args_cls, argv=None):
+    """Retain the old script spellings removed by Transformers 5.26."""
+    parser = HfArgumentParser((ModelArguments, DataArguments, args_cls))
+    aliases = {"--warmup_ratio": "--warmup_steps", "--use_liger": "--use_liger_kernel"}
+    args = []
+    for token in sys.argv[1:] if argv is None else argv:
+        key, sep, value = token.partition("=")
+        args.append(aliases.get(key, key) + sep + value)
+    return parser.parse_args_into_dataclasses(args)

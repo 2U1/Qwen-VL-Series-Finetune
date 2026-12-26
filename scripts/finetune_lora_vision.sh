@@ -15,13 +15,12 @@ NUM_DEVICES=8
 GRAD_ACCUM_STEPS=$((GLOBAL_BATCH_SIZE / (BATCH_PER_DEVICE * NUM_DEVICES)))
 
 # If you want to tune the `embed_token` with LoRA, You need to tune `lm_head` together
-# You should freeze the the merger also, becuase the merger is included in the vision_tower.
+# Frozen base weights with adapters on the language tower, vision blocks and merger.
 
 # If you want to set the min pixels and max pixels for Qwen3-VL, You should set as (N * 32 * 32)
 
-# Please set the gradient_checkpointing to False when you are using LoRA with vision models.
-# If you switch MODEL_NAME to a Qwen3.5 model, set `--disable_flash_attn2 True`.
-# Flash Attention 2 raised CUDA errors for the Qwen3.5 series in local tests, so SDPA is the stable path for now.
+# For full-weight merger training, set --freeze_merger False. The merger then skips LoRA.
+# Qwen3.5-based models and Qwen4 select SDPA automatically.
 
 deepspeed src/train/train_sft.py \
     --use_liger_kernel True \
@@ -52,14 +51,14 @@ deepspeed src/train/train_sft.py \
     --image_max_pixels $((1280 * 28 * 28)) \
     --learning_rate 2e-4 \
     --weight_decay 0.1 \
-    --warmup_ratio 0.03 \
+    --warmup_steps 0.03 \
     --lr_scheduler_type "cosine" \
     --logging_steps 1 \
     --tf32 True \
-    --gradient_checkpointing False \
+    --activation_checkpointing True \
     --report_to tensorboard \
     --lazy_preprocess True \
     --save_strategy "steps" \
     --save_steps 200 \
     --save_total_limit 10 \
-    --dataloader_num_workers 4
+    --dataloader_num_workers 4 "$@"
