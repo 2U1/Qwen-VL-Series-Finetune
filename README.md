@@ -222,7 +222,7 @@ Qwen3.6 and Qwen3.8 use Qwen3.5 model types. Their templates determine the histo
 
 - SFT enables `--assistant_only_logits True`. The language head projects only hidden states that predict supervised tokens. This reduces logits memory in proportion to the number of ignored prompt and padding positions. The transformer still processes the full input. Use `--assistant_only_logits False` for an A/B run.
 
-= `--use_liger_kernel True` enables compatible operations on Qwen2-VL through Qwen3.5-based architectures. The native generation forward and rotary positions are retained. This avoids replacing the Transformers 5.26 cache API and sparse loss. Qwen4, quantized training, classification and multimodal DPO use the native path. ZeRO-3 GRPO also uses native loss because a fused loss can access a partitioned output weight outside its forward. For supported ZeRO-2 GRPO runs, `--liger_grpo_loss_type` can override the Liger loss.
+- `--use_liger_kernel True` enables compatible operations on Qwen2-VL through Qwen3.5-based architectures. The native generation forward and rotary positions are retained. This avoids replacing the Transformers 5.26 cache API and sparse loss. Qwen4, quantized training, classification and multimodal DPO use the native path. ZeRO-3 GRPO also uses native loss because a fused loss can access a partitioned output weight outside its forward. For supported ZeRO-2 GRPO runs, `--liger_grpo_loss_type` can override the Liger loss.
 
 ### Image and video budgets
 
