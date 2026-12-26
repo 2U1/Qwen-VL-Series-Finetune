@@ -16,8 +16,7 @@ GRAD_ACCUM_STEPS=$((GLOBAL_BATCH_SIZE / (BATCH_PER_DEVICE * NUM_DEVICES)))
 export PYTHONPATH=src:$PYTHONPATH
 
 # If you want to set the min pixels and max pixels for Qwen3-VL, You should set as (N * 32 * 32)
-# If you switch MODEL_NAME to a Qwen3.5 model, set `--disable_flash_attn2 True`.
-# Flash Attention 2 raised CUDA errors for the Qwen3.5 series in local tests, so SDPA is the stable path for now.
+# Qwen3.5-based models and Qwen4 select SDPA automatically.
 
 deepspeed src/train/train_sft.py \
     --use_liger_kernel True \
@@ -36,17 +35,17 @@ deepspeed src/train/train_sft.py \
     --num_train_epochs 1 \
     --per_device_train_batch_size $BATCH_PER_DEVICE \
     --gradient_accumulation_steps $GRAD_ACCUM_STEPS \
-    --image_min_pixels $((512 * 28 * 28)) \
-    --image_max_pixels $((1280 * 28 * 28)) \
+    --image_min_pixels $((512 * 32 * 32)) \
+    --image_max_pixels $((1280 * 32 * 32)) \
     --learning_rate 1e-5 \
     --merger_lr 1e-5 \
     --vision_lr 2e-6 \
     --weight_decay 0.1 \
-    --warmup_ratio 0.03 \
+    --warmup_steps 0.03 \
     --lr_scheduler_type "cosine" \
     --logging_steps 1 \
     --tf32 True \
-    --gradient_checkpointing True \
+    --activation_checkpointing True \
     --report_to tensorboard \
     --lazy_preprocess True \
     --save_strategy "steps" \

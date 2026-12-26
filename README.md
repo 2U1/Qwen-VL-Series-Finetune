@@ -1,7 +1,6 @@
 # Fine-tuning Qwen-VL Series
 
-This repository contains a script for training [Qwen2-VL](https://huggingface.co/Qwen/Qwen2-VL-7B-Instruct), [Qwen2.5-VL](https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct)
-, [Qwen3-VL](https://huggingface.co/Qwen/Qwen3-VL-4B-Thinking) and [Qwen3.5](https://huggingface.co/Qwen/Qwen3.5-4B) with only using HuggingFace and [Liger-Kernel](https://github.com/linkedin/Liger-Kernel).
+Fine-tune Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5, Qwen3.6, Qwen3.8 and [Qwen4](https://huggingface.co/Qwen/Qwen4-35B-A3B) with Hugging Face Transformers. The repository supports supervised fine-tuning (SFT), classification, direct preference optimization (DPO) and group relative policy optimization (GRPO).
 
 ## Other projects
 
@@ -14,7 +13,9 @@ This repository contains a script for training [Qwen2-VL](https://huggingface.co
 
 ## Update
 
-- [2026/05/18] 🔥**Upgrade to `liger_kernel==0.8.0`.** Liger 0.8.0 adds official patches for `qwen3_5` / `qwen3_5_moe` and ships **LigerExperts**, a fused MoE expert kernel that auto-accelerates `qwen3_vl_moe` and `qwen3_5_moe` under `--use_liger_kernel True`. The 0.7-era hardcoded fallback that force-disabled Liger for Qwen3.5 in SFT/DPO/GRPO has been removed, and the `mm_token_type_ids` GRPO wrapper is now skipped automatically on Liger ≥ 0.8.0 (kept as a no-op shim for older installs).
+- Added Qwen4, template-aware reasoning history, and distributed vision LoRA checks on the shared Transformers 5.26 stack.
+
+- [2026/05/18] 🔥**Upgrade to `liger_kernel==0.8.0`.**
 - [2026/03/07] 🔥**Supports reasoning mode training for Qwen3-VL and Qwen3.5**
 - [2026/03/07] 🔥**Supports Qwen3.5 Series.**
 - [2026/03/07] Supports Qwen3-VL classification
@@ -43,790 +44,233 @@ This repository contains a script for training [Qwen2-VL](https://huggingface.co
 
 ## Table of Contents
 
-- [Fine-tuning Qwen-VL Series](#fine-tuning-qwen-vl-series)
-  - [Other projects](#other-projects)
-  - [Update](#update)
-  - [Table of Contents](#table-of-contents)
-  - [Supported Features](#supported-features)
-  - [Docker](#docker)
-  - [Installation](#installation)
-    - [Environments](#environments)
-    - [Using `requirements.txt`](#using-requirementstxt)
-    - [Using `environment.yaml`](#using-environmentyaml)
-  - [Training Notes](#training-notes)
-  - [Dataset Preparation](#dataset-preparation)
-    - [Reasoning Format](#reasoning-format)
-  - [Supervised Fine Tuning](#supervised-fine-tuning)
-    - [Full Finetuning](#full-finetuning)
-    - [Finetune with LoRA](#finetune-with-lora)
-    - [Train with video dataset](#train-with-video-dataset)
-      - [Image Resolution for vram usage](#image-resolution-for-vram-usage)
-      - [Merge LoRA Weights](#merge-lora-weights)
-    - [Evaluation during Training](#evaluation-during-training)
-      - [Step 1: Prepare Evaluation Dataset](#step-1-prepare-evaluation-dataset)
-      - [Step 2: Define compute\_metrics Function](#step-2-define-compute_metrics-function)
-      - [Step 3: Modify Training Script](#step-3-modify-training-script)
-      - [Step 4: Add Evaluation Arguments](#step-4-add-evaluation-arguments)
-  - [DPO Finetuning](#dpo-finetuning)
-  - [GRPO Finetuning](#grpo-finetuning)
-    - [Prerequisites](#prerequisites)
-  - [Classification Finetuning](#classification-finetuning)
-      - [Experimental Features](#experimental-features)
-  - [Inference](#inference)
-    - [Gradio Infernce (WebUI)](#gradio-infernce-webui)
-  - [Issue for libcudnn error](#issue-for-libcudnn-error)
-  - [TODO](#todo)
-  - [Known Issues](#known-issues)
-  - [License](#license)
-  - [Citation](#citation)
-  - [Acknowledgement](#acknowledgement)
-
-> [!WARNING]
-> Read [Training Notes](#training-notes) before running any training script. It contains required settings and compatibility notes for `Qwen3.5`, `QLoRA + vision`, `QLoRA + liger`, `DeepSpeed`, and video training.
-
-## Supported Features
-
-- Deepspeed
-- LoRA/QLoRA
-- Full-finetuning
-- Enable finetuning `vision_model` while using LoRA
-- Unfreeze only top-k layer
-- Disable/enable Flash Attention 2
-- Multi-image and video training
-- Training optimized with liger kernel
-- Mixed-modality dataset
-- Direct Preference Optimization (DPO)
-- Group Relative Policy Optimization (GRPO)
-
-## Docker
-
-To simplfy the setting process for training, you could use the provided pre-build environments.<br>
-The settings are done in the conda env named `train`.<br><br>
-You could find more information about the image [here](https://hub.docker.com/repository/docker/john119/vlm/general).
-
-```
-docker pull john119/vlm
-docker run --gpus all -it -v /host/path:/docker/path --name vlm --ipc=host john119/vlm /bin/bash
-```
+- [Installation](#installation)
+- [Training scripts](#training-scripts)
+- [Dataset preparation](#dataset-preparation)
+- [Reasoning format](#reasoning-format)
+- [Training notes](#training-notes)
+- [Evaluation and checkpoints](#evaluation-and-checkpoints)
+- [Merge LoRA weights](#merge-lora-weights)
+- [Inference](#inference)
+- [Validation](#validation)
+- [Troubleshooting](#troubleshooting)
 
 ## Installation
 
-### Environments
-
-- Ubuntu 22.04
-- Nvidia-Driver 550.120
-- Cuda version 12.8
-
-Install the required packages using `environment.yaml`.
-
-### Using `requirements.txt`
+Use a fresh **Python 3.11** environment on Linux x86-64 with an NVIDIA driver compatible with CUDA 12.8. Run commands from the repository root. All model families use the same [requirements](requirements.txt). An older [Docker image](https://hub.docker.com/repository/docker/john119/vlm/general) may need its packages updated.
 
 ```bash
-pip install -r requirements.txt -f https://download.pytorch.org/whl/cu128
-pip install qwen-vl-utils
-pip install flash-attn --no-build-isolation
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pip check
 ```
 
-### Using `environment.yaml`
+Alternatively, `conda env create -f environment.yaml` installs the same requirements. Activate it with `conda activate train`.
+
+| Component | Version | Purpose |
+| --- | --- | --- |
+| PyTorch / Triton | 2.8.0 / 3.4.0 | CUDA training |
+| Transformers | 5.26.0 | Native multimodal models, including `qwen4_moe` |
+| PEFT / Accelerate / DeepSpeed | 0.22.0 / 1.16.0 / 0.20.4 | Adapters and distributed training |
+| [TRL](https://pypi.org/project/trl/0.26.2/) | 0.26.2 | Pinned for multimodal DPO, GRPO and the Liger loss interface |
+| [Liger Kernel](https://pypi.org/project/liger-kernel/0.8.7/) | 0.8.7 | Optional optimized operations on supported architectures |
+| [Flash Linear Attention](https://pypi.org/project/flash-linear-attention/0.5.2/) | 0.5.2 | Gated DeltaNet on compatible GPUs |
+
+Flash Attention 2 is optional. For Qwen2-VL, Qwen2.5-VL and Qwen3-VL, install it after PyTorch with `python -m pip install flash-attn --no-build-isolation` or set `--disable_flash_attn2 True` to use SDPA. The Qwen3.5 family and Qwen4 select SDPA automatically for full attention. Linear attention uses a separate kernel. Transformers can fall back to PyTorch on unsupported devices. A `causal_conv1d` fallback warning concerns a separate optional convolution kernel.
+
+## Training scripts
+
+Set your model, paths, GPU count, batch size and output directory in the example you use. The effective batch size for SFT is `per_device_train_batch_size × number of GPUs × gradient_accumulation_steps`. Use one output directory per experiment. Existing `checkpoint-*` directories trigger automatic resume.
+
+| Goal | Command | What trains in the example |
+| --- | --- | --- |
+| Full SFT | `bash scripts/finetune.sh` | Language, vision and merger |
+| Language LoRA | `bash scripts/finetune_lora.sh` | Language adapters plus full vision and merger weights |
+| Language and vision LoRA | `bash scripts/finetune_lora_vision.sh` | Adapters on both towers and the merger |
+| Video SFT | `bash scripts/finetune_video.sh` | Full model, sampled video frames |
+| DPO | `bash scripts/finetune_dpo.sh` | Preference pairs |
+| GRPO | `bash scripts/finetune_grpo.sh` | Vision and merger, with a frozen language model |
+| Classification | `bash scripts/finetune_cls.sh` | Vision, merger and classification head |
+
+### Qwen4
+
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) uses the native [Transformers backbone](https://huggingface.co/docs/transformers/model_doc/qwen4_moe) and a custom [tokenizer and processor](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/README-tokenizer.md). Review the checkpoint's Python files before opting in. The Qwen4 example passes `--trust_remote_code True`. Other scripts leave it off. For reproducible runs use a reviewed local snapshot as `--model_id`.
 
 ```bash
-conda env create -f environment.yaml
-conda activate train
-pip install qwen-vl-utils
-pip install flash-attn --no-build-isolation
+bash scripts/finetune_qwen4.sh train.json /datasets/media \
+    --eval_path eval.json --eval_strategy steps --eval_steps 100 \
+    --enable_reasoning True --preserve_thinking True
 ```
 
-**Note:** You should install flash-attn after installing the other packages.
+The example uses BF16 LoRA, ZeRO-3 CPU offload, a microbatch of one and a 4,096-token cap. Budget for the full resident or sharded weights, including the large PLE n-gram embeddings, even though only a fraction of MoE parameters activate per token. There is no single-GPU fit guarantee. The n-gram table is excluded from LoRA. The QSA indexer produces discrete top-k indices and has no gradient from the training objectives here, so it stays frozen. FP8 training has not been validated.
 
-## Training Notes
+Qwen4 expects token IDs from the official encoder. SFT uses its assistant label mask, DPO shares one tokenized prompt across candidates, and GRPO preserves the token IDs through generation. Decoding and re-tokenizing the prompt can reinterpret user text as control tokens.
 
-- `Qwen3.5` series: use `--disable_flash_attn2 True` for now. In local testing, Flash Attention 2 raised CUDA errors while `sdpa` was stable. This applies to SFT, CLS, DPO, and GRPO.
-- `QLoRA + vision`: do not combine quantization (`--bits 4` / `--bits 8`) with vision training (`--vision_lora True`, `--freeze_vision_tower False`, or `--unfreeze_topk_vision > 0`). Use `--bits 16` if you want to train vision-related modules.
-- `QLoRA + liger`: disable liger when using QLoRA.
-- `DeepSpeed`: zero2 is usually faster and often more stable than zero3, but it uses more memory.
-- `Video`: do not set `fps` and `nframes` at the same time.
-- `Top-k unfreeze`: if you use `--unfreeze_topk_llm` or `--unfreeze_topk_vision`, keep the corresponding base module frozen first with `--freeze_llm True` or `--freeze_vision_tower True`.
-- `Learning rates`: `vision_model` usually works better with a learning rate about 5x to 10x smaller than `language_model`.
+## Dataset preparation
 
-## Dataset Preparation
+Use a JSON array. Relative media paths resolve against `--image_folder`. Use one `<image>` or `<video>` marker per file in user turns, in file order. A batch can mix text, image and video rows. Keep images and videos in separate rows. Omit media fields for text-only rows. Use `--preserve_media_token_whitespace True` to keep newlines around media markers.
 
-The script requires a dataset formatted according to the LLaVA specification. The dataset should be a JSON file where each entry contains information about conversations and images. Ensure that the image paths in the dataset match the provided `--image_folder`.<br>
-
-**When using a multi-image dataset, the image tokens should all be `<image>`, and the image file names should have been in a list.**<br><br>
-**Please see the example below and follow format your data.**
-
-<details>
-<summary>Example for single image dataset</summary>
+### SFT and GRPO
 
 ```json
 [
   {
-    "id": "000000033471",
-    "image": "000000033471.jpg",
+    "image": ["left.png", "right.png"],
     "conversations": [
-      {
-        "from": "human",
-        "value": "<image>\nWhat are the colors of the bus in the image?"
-      },
-      {
-        "from": "gpt",
-        "value": "The bus in the image is white and red."
-      },
-      {
-        "from": "human",
-        "value": "What feature can be seen on the back of the bus?"
-      },
-      {
-        "from": "gpt",
-        "value": "The back of the bus features an advertisement."
-      },
-      {
-        "from": "human",
-        "value": "Is the bus driving down the street or pulled off to the side?"
-      },
-      {
-        "from": "gpt",
-        "value": "The bus is driving down the street, which is crowded with people and other vehicles."
-      }
+      {"from": "human", "value": "Left <image>\nRight <image>\nWhich one is brighter?"},
+      {"from": "gpt", "value": "The left image."},
+      {"from": "human", "value": "What color is the sky there?"},
+      {"from": "gpt", "value": "Blue."}
     ]
-  }
-  ...
-]
-```
-
-</details>
-
-<details>
-<summary>Example for multi image dataset</summary>
-
-```json
-[
-  {
-    "id": "000000033471",
-    "image": ["000000033471.jpg", "000000033472.jpg"],
-    "conversations": [
-      {
-        "from": "human",
-        "value": "<image>\n<image>\nIs the perspective of the camera differnt?"
-      },
-      {
-        "from": "gpt",
-        "value": "Yes, It the perspective of the camera is different."
-      }
-    ]
-  }
-  ...
-]
-```
-
-</details>
-
-<details>
-<summary>Example for video dataset</summary>
-
-```json
-[
-  {
-    "id": "sample1",
-    "video": "sample1.mp4",
-    "conversations": [
-      {
-        "from": "human",
-        "value": "<video>\nWhat is going on in this video?"
-      },
-      {
-        "from": "gpt",
-        "value": "A man is walking down the road."
-      }
-    ]
-  }
-  ...
-]
-```
-
-</details>
-
-<details>
-<summary>Example for DPO dataet</summary>
-
-```json
-[
-  {
-    "id": "e4cd017f-3854-4019-9cc1-9dacacb5d424",
-    "image": "example_0_0.png",
-    "prompt": "<image>\nDescribe the key features of the image in great detail.",
-    "chosen": "The image features a modern, multi-colored train parked on a train track, occupying a significant portion of the scene. The train has a unique and striking design, with red, white, and blue colors, as well as yellow accents. It appears to be a high-speed train, indicating its advanced engineering and potential for fast travel.\n\nThe train is situated next to a platform, suggesting that it may be at a train station. The overall scene conveys a sense of transportation and modern technology, with the vibrant and sleek train as the main subject.",
-    "rejected": "The image features a modern, colorful train parked on a set of train tracks. The train has a striking design, with red, white, and blue colors as well as yellow accents. It appears to be a high-speed train, ready for departure.\n\nThe train spans a significant portion of the image, from the left to the right side. The train tracks can be seen clearly beneath the train, emphasizing its position on the railway line. The overall scene gives off an impression of a contemporary and efficient mode of transportation."
   },
   {
-    "id": "5e19e647-e5d3-4bcf-82e9-d262570743ae",
-    "image": "example_1_0.png",
-    "prompt": "<image>\nIs this bus in the USA?",
-    "chosen": "Yes, based on the image, it can be assumed that this bus is in the USA. The location of the bus cannot be accurately determined.",
-    "rejected": "No, it's not in the USA. The image does not provide specific information on where the bus is located. However, we can say that it's not in the United States."
-  }
-  ...
-]
-```
-
-</details>
-
-<details>
-<summary>Example for GRPO dataset</summary>
-
-```json
-[
-  {
-    "id": "06bc8a17-bb1c-4007-8c08-92c41e2628b2",
-    "image": "image_2.jpg",
+    "video": "clip.mp4",
     "conversations": [
-      {
-        "from": "human",
-        "value": "<image>\nBased on the image, which geometric method is used to determine the bearing angle, and why is it the most appropriate choice?"
-      },
-      {
-        "from": "gpt",
-        "reasoning": "Let's analyze the image step-by-step. The image shows a right-angled triangle with points B, C, and A. The angle at point B is a right angle, indicating that trigonometric functions can be applied. To find the bearing angle, we need to relate the sides of the triangle. The tangent function is suitable here because it relates the opposite side (BC) to the adjacent side (AB) in a right-angled triangle. By using the tangent function, we can calculate the angle at point A, which is the bearing angle. Therefore, the most appropriate geometric method is the use of trigonometric functions.",
-        "value": "<answer>A</answer>"
-      }
+      {"from": "human", "value": "<video>\nWhat happens at the end?"},
+      {"from": "gpt", "value": "The train stops."}
     ]
-  }
-  ...
-]
-```
-
-</details>
-
-### Reasoning Format
-
-You can keep using the normal dataset format, but if you want to train with an explicit reasoning trace you should add a separate `reasoning` field instead of manually concatenating `<think>...</think>` into `value`.
-
-Use `--enable_reasoning True` only for the following model families:
-
-- `Qwen/Qwen3-VL-*-Thinking`
-- `Qwen/Qwen3.5-*`
-
-When `--enable_reasoning True` is enabled, the dataset pipeline follows the official chat template behavior for supported models:
-
-- The assistant prompt scaffold is treated as prompt-only and masked out from the loss.
-- If a reasoning field is present, the prompt is prefixed with the model's reasoning prefill, such as `<|im_start|>assistant\n<think>\n`, and the label starts from the reasoning body.
-- The `reasoning` field is inserted into the reasoning block.
-- The `value` field is treated as the final answer body after the reasoning block.
-
-This is intended to make training-time formatting match the model's default inference-time chat template as closely as possible for supported reasoning models.
-
-For unsupported models such as `Qwen2-VL`, `Qwen2.5-VL`, and non-thinking `Qwen3-VL-Instruct`, `--enable_reasoning True` raises an error on purpose.
-
-**Qwen3.5 special case**
-
-- `Qwen3.5` is the only supported family where samples may mix reasoning and non-reasoning data under `--enable_reasoning True`.
-- If a `Qwen3.5` sample has a `reasoning` field, the prompt uses the open thinking scaffold and the label starts from the reasoning body.
-- If a `Qwen3.5` sample does not have a `reasoning` field, the dataset uses the official non-thinking scaffold `<think>\n\n</think>\n\n` as prompt-only and trains only on the final answer.
-- Even with `--enable_reasoning False`, `Qwen3.5` still uses the official non-thinking prompt scaffold so that training stays compatible with normal `enable_thinking=False` inference.
-
-**Qwen3-VL-Thinking restriction**
-
-- `Qwen3-VL-*-Thinking` does not support reasoning-optional samples in this repo.
-- If you use `--enable_reasoning True` with `Qwen3-VL-*-Thinking`, every assistant sample must include a non-empty `reasoning` field.
-
-**SFT / GRPO format**
-
-Add `reasoning` to the assistant turn:
-
-```json
-[
+  },
   {
-    "id": "sample_reasoning",
-    "image": "example.jpg",
     "conversations": [
-      {
-        "from": "human",
-        "value": "<image>\nDescribe what happened here."
-      },
-      {
-        "from": "gpt",
-        "reasoning": "The vehicle is in a place where it normally should not be. It is partially submerged and visibly damaged, so an accident is the most likely explanation.",
-        "value": "A damaged vehicle is partially submerged in a swimming pool."
-      }
+      {"from": "human", "value": "What is 2 + 3?"},
+      {"from": "gpt", "value": "5"}
     ]
   }
 ]
 ```
 
-**DPO format**
+SFT supervises the assistant portions of the rendered conversation. GRPO uses the last assistant turn as the reference and includes earlier turns in the prompt. Edit [reward functions](src/train/reward_funcs.py) to suit your output format. The trainer discovers functions ending in `_reward`. Check that rewards vary within each group. Choose `--num_generations` so it divides the generation batch size. Use the Transformers generation backend for multimodal GRPO.
 
-Add `chosen_reasoning` and `rejected_reasoning` alongside the corresponding answers:
+The example accumulates two microbatches so a single GPU can generate a pair. The default generation batch size is `per_device_train_batch_size × GPU count × gradient_accumulation_steps`. For evaluation, `per_device_eval_batch_size × GPU count` must be divisible by `--num_generations_eval`, which defaults to `--num_generations`. Setting `--beta 0` skips the reference pass and removes the KL penalty. With full weights this also avoids loading a second model.
+
+### DPO
 
 ```json
 [
   {
-    "id": "sample_dpo_reasoning",
-    "image": "example.jpg",
-    "prompt": "<image>\nDescribe what happened here.",
-    "chosen_reasoning": "The scene is unusual because the vehicle is in a pool and appears damaged, which strongly suggests an accident or deliberate crash scenario.",
-    "chosen": "A damaged vehicle is partially submerged in a swimming pool.",
-    "rejected_reasoning": "The image simply shows a vehicle near water, so there is not enough evidence to say anything unusual happened.",
-    "rejected": "A car is parked beside a swimming pool."
+    "image": "station.jpg",
+    "prompt": "<image>\nWhich vehicle is visible?",
+    "chosen": "A train.",
+    "rejected": "A bicycle."
   }
 ]
 ```
 
-**Notes**
+Set `--dpo_loss sigmoid` and tune `--beta`. With ZeRO-2 or a single device, `--precompute_ref_log_probs True` caches one pair of reference scores per row. Use `False` with ZeRO-3. Full DPO otherwise loads a second model. PEFT normally evaluates the reference with adapters disabled. If you also train full modules, those weights are shared with that reference.
 
-- The position of the `reasoning` key inside the JSON object does not matter. It can appear before or after `value`.
-- Keep the final answer in `value`, `chosen`, and `rejected`. Do not manually wrap them with `<think>` when using `--enable_reasoning True`.
-- For DPO, each sample must provide both `chosen_reasoning` and `rejected_reasoning`, or neither of them.
-- Reasoning-optional samples are supported only for `Qwen3.5`. `Qwen3-VL-*-Thinking` requires reasoning on every sample when `--enable_reasoning True` is enabled.
-- For `Qwen3.5`, the scaffold inserted by the official chat template remains prompt-only. The loss starts from the reasoning body if present, otherwise from the final answer.
-- If you want complete manual control over the output format, leave `--enable_reasoning False`. Note that `Qwen3.5` still uses the official non-thinking scaffold for compatibility.
+### Classification
 
-<br><br>
-
-Adding the new domain-specific data on top of the general data from open-source data will enhance downstream capabilities while retaining the foundational skills. Of course, you can also choose to fine-tune solely on the new data based on your requirements.
-
-## Supervised Fine Tuning
-
-⚠️**For dense Qwen3-VL models, full fine-tuning with liger-kernel can be slow. Consider turning off liger-kernel or switching to zero2 in that case.**<br>
-✅**Qwen3-VL-MoE and Qwen3.5-MoE use Liger 0.8.0's fused `LigerExperts` kernel automatically, so leaving `--use_liger_kernel True` is recommended for MoE variants.**<br><br>
-
-**Tip:** You could use `adamw_bnb_8bit` for optimizer to save memory.
-
-To run the training script, use the following command:
-
-### Full Finetuning
-
-```bash
-bash scripts/finetune.sh
+```json
+[
+  {"image": "station.jpg", "prompt": "Is a vehicle visible?", "label": "A"},
+  {"video": "park.mp4", "prompt": "Is a vehicle visible?", "label": "B"}
+]
 ```
 
-### Finetune with LoRA
+Use `--label_map_path /path/to/label_map.json` for a JSON mapping from class names to zero-based IDs. Alternatively, edit `CLASS_2_ID` and the fallback `USER_MESSAGE` in [cls_dataset.py](src/dataset/cls_dataset.py). Set `--num_labels` to match the mapping. The head pools the last valid token. Use `--mlp_head_dim` and `--mlp_head_dropout` to add a hidden layer. Choose `cross_entropy`, `focal_loss`, `class_balanced_cross_entropy` or `class_balanced_focal_loss` with `--loss_type`. Focal loss accepts `--focal_alpha` and `--focal_gamma`. Class balancing accepts `--class_balanced_beta`. The example monitors `eval_f1`. Set `--early_stopping_patience` and `--early_stopping_threshold` to enable early stopping.
 
-If you want to train only the language model with LoRA and perform full training for the vision model:
+## Reasoning format
 
-```bash
-bash scripts/finetune_lora.sh
-```
-
-If you want to train both the language model and the vision model with LoRA:
-
-```bash
-bash scripts/finetune_lora_vision.sh
-```
-
-**IMPORTANT:** If you want to tune the `embed_token` with LoRA, You need to tune `lm_head` together.
-
-<details>
-<summary>Training arguments</summary>
-
-- `--deepspeed` (str): Path to DeepSpeed config file (default: "scripts/zero2.json").
-- `--data_path` (str): Path to the LLaVA formatted training data (a JSON file). **(Required)**
-- `--image_folder` (str): Path to the images folder as referenced in the LLaVA formatted training data. **(Required)**
-- `--model_id` (str): Path to the Qwen2-VL model. **(Required)**
-- `--use_liger` (bool): Option for using liger kernel to save memory.
-- `--output_dir` (str): Output directory for model checkpoints
-- `--num_train_epochs` (int): Number of training epochs (default: 1).
-- `--per_device_train_batch_size` (int): Training batch size per GPU per forwarding step.
-- `--gradient_accumulation_steps` (int): Gradient accumulation steps (default: 4).
-- `--freeze_vision_tower` (bool): Option to freeze vision_model (default: False).
-- `--freeze_llm` (bool): Option to freeze LLM (default: False).
-- `--freeze_merger` (bool): Option to tune projector (default: False).
-- `--num_lora_modules` (int): Number of target modules to add LoRA (-1 means all layers).
-- `--vision_lr` (float): Learning rate for vision_model.
-- `--merger_lr` (float): Learning rate for merger(projector).
-- `--learning_rate` (float): Learning rate for language module.
-- `--bf16` (bool): Option for using bfloat16.
-- `--fp16` (bool): Option for using fp16.
-- `--image_min_pixels` (int): Option for minimum input tokens for image.
-- `--image_max_pixles` (int): Option for maximum maxmimum tokens for image.
-- `--video_min_pixels` (int): Option for minimum input tokens for video.
-- `--video_max_pixles` (int): Option for maximum maxmimum tokens for video.
-- `--image_resized_width` (int): Option for setting the width of the input image.
-- `--image_resized_height` (int): Option for setting the height of the input image.
-- `--video_resized_width` (int): Option for setting the width of the input video.
-- `--video_resized_height` (int): Option for setting the height of the input video.
-- `--fps` (float): Frames per second for video data.
-- `--nframes` (int): Number of frames for video data.
-- `--enable_reasoning` (bool): Enable structured reasoning fields for supported reasoning models (`Qwen3-VL-Thinking`, `Qwen3.5`). `Qwen3.5` may mix reasoning and non-reasoning samples. `Qwen3-VL-Thinking` requires a non-empty reasoning field on every sample. For DPO, each sample must provide both `chosen_reasoning` and `rejected_reasoning`, or neither of them.
-- `--unfreeze_topk_llm` (int): Number of top layers to unfreeze in the language model.
-- `--unfreeze_topk_vision` (int): Number of top layers to unfreeze in the vision model.
-- `--lora_enable` (bool): Option for using LoRA.
-- `--vision_lora` (bool): Option for including `vision_tower` in LoRA module. `lora_enable` should be `True` to use this option.
-- `--use_dora` (bool): Option for using DoRA instead of LoRA. `lora_enable` should be `True` to use this option.
-- `--lora_namespan_exclude` (str): Exclude modules with namespans to add LoRA.
-- `--max_seq_length` (int): Maximum sequence length (default: 32K).
-- `--bits` (int): Quantization bits (default: 16).
-- `--disable_flash_attn2` (bool): Disable Flash Attention 2.
-- `--report_to` (str): Reporting tool (choices: 'tensorboard', 'wandb', 'none') (default: 'tensorboard').
-- `--logging_dir` (str): Logging directory (default: "./tf-logs").
-- `--lora_rank` (int): LoRA rank (default: 128).
-- `--lora_alpha` (int): LoRA alpha (default: 256).
-- `--lora_dropout` (float): LoRA dropout (default: 0.05).
-- `--logging_steps` (int): Logging steps (default: 1).
-- `--dataloader_num_workers` (int): Number of data loader workers (default: 4).
-
-</details>
-
-### Train with video dataset
-
-You can train the model using a video dataset. You can set LoRA configs and use for LoRA too.<br>
-
-```bash
-bash scripts/finetune_video.sh
-```
-
-When training with video, it behaves like multi-image input, so adjust `max_pixels` and `fps` based on the available VRAM.
-
-If you run out of vram, you can use [zero3_offload](./scripts/zero3_offload.json) instead of [zero3](./scripts/zero3_offload.json).<br>
-You could use [zero2_offload](./scripts/zero2_offload.json) for a bit faster training.
-
-#### Image Resolution for vram usage
-
-The model supprots a wide range of resolution inputs. By default, it uses the native resolution for input.
-For better performance using native or higer pixel numbers are recommended, however it takes too much memory and computation time for large images. So you could adjust the pixel numbers for it.
-The model splits the image into `token * 28 * 28` so you could just change the the token_num part in the script. <br><br>
-⚠️**For Qwen3-VL models, it should be `token * 32 * 32`.**<br><br>
-For example:
-
-```
---image_min_pixels $((256 * 28 * 28))
---image_max_pixels $((1280 * 28 * 28))
---video_min_pixels $((128 * 28 * 28))
---video_max_pixels $((768 * 28 * 28))
-```
-
-Besides you could directly set the image/video height and width to control over the memory.
-
-```
---image_resized_width 448
---image_resized_height 448
---video_resized_width 448
---video_resized_height 448
-```
-
-These values will be rounded to the nearest multiple of 28.
-
-#### Merge LoRA Weights
-
-```
-bash scripts/merge_lora.sh
-```
-
-**Note:** Remember to replace the paths in `finetune.sh` or `finetune_lora.sh` with your specific paths. (Also in `merge_lora.sh` when using LoRA.)
-
-### Evaluation during Training
-
-You can run generation-based evaluation during training by providing an evaluation dataset and a custom `compute_metrics` function. This allows you to monitor metrics like accuracy, BLEU, or any custom metric based on the model's generated text outputs.
-
-#### Step 1: Prepare Evaluation Dataset
-
-The evaluation dataset uses the same format as the training dataset. Place your evaluation data JSON file and specify the path using `--eval_path`.
+Use `--enable_reasoning True` to read an assistant's `reasoning` or `reasoning_content` field. Keep the answer in `value`. The processor adds the thinking delimiters. DPO takes `chosen_reasoning` and `rejected_reasoning` together or neither. Both candidates must have identical prompts.
 
 ```json
 [
   {
-    "id": "eval_001",
-    "image": "test_image.jpg",
     "conversations": [
-      {
-        "from": "human",
-        "value": "<image>\nWhat is shown in this image?"
-      },
-      {
-        "from": "gpt",
-        "value": "A cat sitting on a couch."
-      }
+      {"from": "human", "value": "What is 3 times 4?"},
+      {"from": "gpt", "reasoning": "Three groups of four make twelve.", "value": "12"},
+      {"from": "human", "value": "Add 1."},
+      {"from": "gpt", "reasoning": "12 + 1 = 13.", "value": "13"}
     ]
   }
 ]
 ```
 
-#### Step 2: Define compute_metrics Function
+`--preserve_thinking` controls **earlier** assistant traces. Omit it to follow the checkpoint. In the example, the first answer stays in the context whichever policy is used. Its reasoning only appears in the input and SFT labels if the template keeps it. The last trace is never included in the GRPO prompt. The inference template should use the same settings.
 
-Create a custom `compute_metrics` function in your training script. The function receives a `GenerativeEvalPrediction` object containing:
+| Checkpoint | Structured reasoning | Earlier traces by default | Overrides |
+| --- | --- | --- | --- |
+| Qwen2-VL, Qwen2.5-VL, Qwen3-VL Instruct | Disabled | — | Leave `--enable_reasoning False` |
+| [Qwen3-VL Thinking](https://huggingface.co/Qwen/Qwen3-VL-4B-Thinking) | Required per assistant turn when enabled | Removed | No preservation switch |
+| [Qwen3.5](https://huggingface.co/Qwen/Qwen3.5-0.8B/blob/main/chat_template.jinja) | Optional | Removed | No preservation switch in the original template |
+| [Qwen3.6](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/main/chat_template.jinja) | Optional | Removed | `--preserve_thinking True` |
+| [Qwen3.8](https://huggingface.co/Qwen/Qwen3.8-27B) | Optional | Kept | `--preserve_thinking False`, `--reasoning_effort low/medium/xhigh` |
+| [Qwen4](https://huggingface.co/Qwen/Qwen4-35B-A3B) | Optional | Kept | `--preserve_thinking False`, `--reasoning_effort low/high/xhigh` |
 
-- `predictions`: List of generated text strings from the model
-- `references`: List of ground truth answer strings
+Qwen3.6 and Qwen3.8 use Qwen3.5 model types. Their templates determine the history policy and effort instructions. Choose one effort value. An absent trace on the final assistant turn selects the non-thinking prompt for optional-reasoning checkpoints. Keep `--enable_reasoning False` for datasets without structured traces. Unsupported preservation and effort requests raise an error.
 
-```python
-from src.trainer import GenerativeEvalPrediction
+## Training notes
 
-def compute_metrics(eval_pred: GenerativeEvalPrediction):
-    predictions = eval_pred.predictions
-    references = eval_pred.references
+### LoRA, checkpointing and distributed training
 
-    # Example: Exact match accuracy
-    correct = sum(
-        1 for p, r in zip(predictions, references)
-        if p.strip().lower() == r.strip().lower()
-    )
-    accuracy = correct / len(predictions) if predictions else 0
+- Use `--lora_enable True --freeze_llm True` for language adapters. For a fully frozen vision branch, also set `--freeze_vision_tower True --freeze_merger True --vision_lora False`.
+- Vision adapters require `--vision_lora True --freeze_vision_tower True`. With `--freeze_merger True` the merger base stays frozen and can take adapters. Exclude `merger` in `--lora_namespan_exclude` to freeze it completely. With `--freeze_merger False` the merger trains in full and skips LoRA. The same rule applies to DeepStack mergers.
+- The examples exclude `lm_head` and `embed_tokens`. Set `--lora_rank`, `--lora_alpha`, `--lora_dropout` and optionally `--use_dora True`. `--num_lora_modules` limits targets from the end of the module list. Excluding all vision blocks while requesting vision LoRA is an error.
+- Use `--unfreeze_topk_llm` or `--unfreeze_topk_vision` with the corresponding tower frozen to train selected upper layers. Separate rates are available through `--vision_lr`, `--merger_lr` and `--head_lr` for the classification head.
+- For 4/8-bit training, freeze the vision tower and leave vision LoRA and top-k vision training off. Use 16-bit weights to train vision blocks.
+- Use `--activation_checkpointing True`. The default for vision LoRA uses non-reentrant checkpointing outside ZeRO-3. ZeRO-3 defaults to reentrant checkpointing and supplies gradient-bearing patch embeddings to frozen vision blocks. GRPO restores the same settings after generation. Use `--warmup_steps 0.03` for a 3% warmup.
+- A distributed batch runs the vision tower once per rank, combining image and video patches. A text-only rank uses one spatial merge group and contributes zero vision gradient locally. Single-device text and cached decode skip that extra forward.
 
-    return {"accuracy": accuracy}
-```
+### Memory and kernels
 
-#### Step 3: Modify Training Script
+SFT enables `--assistant_only_logits True`. The language head projects only hidden states that predict supervised tokens. This reduces logits memory in proportion to the number of ignored prompt and padding positions. The transformer still processes the full input. Use `--assistant_only_logits False` for an A/B run. Match the model, data order, expanded visual tokens, microbatch, effective batch, precision, attention backend, optimizer, offload, checkpointing and save schedule when comparing with LLaMA-Factory. Compare peak GPU allocation and tokens per second after warmup.
 
-Update your training script (`src/train/train_sft.py`) to pass `compute_metrics` to the trainer:
+`--use_liger_kernel True` enables compatible operations on Qwen2-VL through Qwen3.5-based architectures. The native generation forward and rotary positions are retained. This avoids replacing the Transformers 5.26 cache API and sparse loss. Qwen4, quantized training, classification and multimodal DPO use the native path. ZeRO-3 GRPO also uses native loss because a fused loss can access a partitioned output weight outside its forward. For supported ZeRO-2 GRPO runs, `--liger_grpo_loss_type` can override the Liger loss.
 
-```python
-from src.trainer import QwenSFTTrainer, GenerativeEvalPrediction
+### Image and video budgets
 
-def compute_metrics(eval_pred: GenerativeEvalPrediction):
-    predictions = eval_pred.predictions
-    references = eval_pred.references
-    correct = sum(1 for p, r in zip(predictions, references) if p.strip() == r.strip())
-    return {"accuracy": correct / len(predictions)}
+Use `--image_min_pixels`, `--image_max_pixels`, `--video_min_pixels` and `--video_max_pixels`. Approximate one merged spatial token as `28 × 28` pixels on Qwen2/2.5-VL and `32 × 32` on Qwen3-VL and later. Set both resized dimensions if you need a fixed resolution, e.g. `--image_resized_width 448 --image_resized_height 448`. For videos, choose one of `--fps` or `--nframes`. Each video's sampled timestamps are passed separately.
 
-# ... (model and data setup code)
+`--max_seq_length` defaults to 32,768 for SFT, DPO and classification. It applies after visual expansion. SFT and classification can trim trailing text. Truncation that would orphan media or remove all SFT targets fails with the row index. DPO preserves the prompt and caps each completion. GRPO uses `--max_prompt_length` and `--max_completion_length`. Reduce the media budget or raise the prompt limit if the expanded prompt is too long.
 
-trainer = QwenSFTTrainer(
-    model=model,
-    processing_class=processor,
-    args=training_args,
-    compute_metrics=compute_metrics,  # Add this line
-    **data_module
-)
-```
+## Evaluation and checkpoints
 
-#### Step 4: Add Evaluation Arguments
+Use `--eval_path eval.json --eval_strategy steps --eval_steps 100`. `--eval_image_folder` defaults to the training media directory. Set `--logging_steps 1 --report_to tensorboard` and run `tensorboard --logdir output` with TensorBoard installed. For SFT loss only, no metrics callback is required.
 
-Add these arguments to your training script:
-
-```bash
-  --eval_path /path/to/eval.json \
-  --eval_strategy steps \
-  --eval_steps 500 \
-  --per_device_eval_batch_size 1 \
-  --generation_max_new_tokens 256 \
-  --prediction_loss_only False \
-  # ... other arguments
-```
-
-<details>
-<summary>Evaluation Arguments</summary>
-
-- `--eval_path` (str): Path to the evaluation data JSON file.
-- `--eval_strategy` (str): Evaluation strategy - "steps" or "epoch" (default: "no").
-- `--eval_steps` (int): Number of steps between evaluations (when eval_strategy="steps").
-- `--per_device_eval_batch_size` (int): Batch size for evaluation (default: 8).
-- `--generation_max_new_tokens` (int): Maximum new tokens to generate during evaluation (default: 512).
-- `--prediction_loss_only` (bool): Set to False to enable generation-based evaluation (default: True).
-
-</details>
-
-<details>
-<summary>Example: Custom Metrics with Multiple Scores</summary>
+For SFT generation metrics, pass a callback like this to `QwenSFTTrainer(compute_metrics=compute_metrics, ...)` in [train_sft.py](src/train/train_sft.py) and set `--prediction_loss_only False --generation_max_new_tokens 128`. Evaluation generates the final assistant response in each conversation.
 
 ```python
-from src.trainer import GenerativeEvalPrediction
-import re
-
-def compute_metrics(eval_pred: GenerativeEvalPrediction):
-    predictions = eval_pred.predictions
-    references = eval_pred.references
-
-    # Exact match
-    exact_matches = sum(
-        1 for p, r in zip(predictions, references)
-        if p.strip().lower() == r.strip().lower()
-    )
-
-    # Contains match (reference appears in prediction)
-    contains_matches = sum(
-        1 for p, r in zip(predictions, references)
-        if r.strip().lower() in p.strip().lower()
-    )
-
-    n = len(predictions)
-    return {
-        "exact_match": exact_matches / n if n > 0 else 0,
-        "contains_match": contains_matches / n if n > 0 else 0,
-    }
+def compute_metrics(pred):
+    matches = [a.strip() == b.strip() for a, b in zip(pred.predictions, pred.references, strict=True)]
+    return {"exact_match": sum(matches) / len(matches)}
 ```
 
-</details>
+Set `--save_strategy steps --save_steps 200 --save_total_limit 3` for resumable checkpoints. Use `--resume_from_checkpoint output/run/checkpoint-200` to choose one explicitly. Keep `non_lora_state_dict.bin` with the adapter. It holds fully trained weights such as the merger. For DeepSpeed resume, also retain the optimizer and rank shards.
 
-**Note:** Generation-based evaluation is slower than loss-only evaluation because it runs `model.generate()` for each sample. Consider using a smaller evaluation dataset or less frequent evaluation steps.
+## Merge LoRA weights
 
-## DPO Finetuning
-
-You can train the model using Direct Preference Optimization (DPO).<br>
-The process is quite similar to Supervised Fine-Tuning (SFT), and you can also apply LoRA during DPO training just like in SFT.
-
-If you are training a supported reasoning model, add `--enable_reasoning True` and provide `chosen_reasoning` / `rejected_reasoning` in the dataset as described in [Reasoning Format](#reasoning-format). Each DPO sample must contain both reasoning fields or neither of them, and reasoning-optional samples are supported only for `Qwen3.5`.
+For generation adapters use [merge_lora.sh](scripts/merge_lora.sh) or run the following from the repository root. Pass `--trust-remote-code` for a reviewed Qwen4 processor. A local base checkpoint allows the merge to retain ignored `mtp.*` weights.
 
 ```bash
-bash scripts/finetune_dpo.sh
+PYTHONPATH=src python src/merge_lora_weights.py \
+    --model-path output/qwen4_lora \
+    --model-base /models/Qwen4-35B-A3B \
+    --save-model-path output/qwen4_merged \
+    --trust-remote-code --safe-serialization
 ```
-
-Most of the training arugments are same as SFT, but few other arguments are added for DPO training.
-
-<details>
-<summary>Training arguments</summary>
-
-- `--dpo_loss` (str): Loss type for dpo. (default: 'sigmoid')
-- `--precompute_ref_log_probs` (bool): Wheter to precompute the reference log probs (default: False)
-- `--beta` (float): The beta value for DPO (default: 0.1)
-
-</details>
-
-## GRPO Finetuning
-
-You can traing the model using Group Relative Policy Optimization (GRPO) <br>
-The process is quite similar to Supervised Fine-Tuning (SFT), and you can also apply LoRA during GRPO training just like in SFT.<br>
-<br>
-
-If you are training a supported reasoning model, add `--enable_reasoning True` and store the assistant reasoning in the `reasoning` field of the assistant turn as described in [Reasoning Format](#reasoning-format). Reasoning-optional samples are supported only for `Qwen3.5`.
-
-### Prerequisites
-
-| What                      | Where                       | Notes                                                                                       |
-| ------------------------- | --------------------------- | ------------------------------------------------------------------------------------------- |
-| **Reward functions**      | `src/train/reward_funcs.py` | Add any function that ends with `_reward`. The training script picks them up automatically. |
-| **Custom system prompts** | `src/constants.py`          | Append your own prompt strings here.                                                        |
-
-You could start training using this script.<br>
-Before training, **Please check the dataset format once more.** The format is a bit different from other training methods.
-
-```bash
-bash scripts/finetune_grpo.sh
-```
-
-Most of the training arugments are same as SFT, but few other arguments are added for GRPO training.
-
-<details>
-<summary>Training arguments</summary>
-
-- `--temperature` (float): Generation config (default: 0.9)
-- `--top_p` (float): Generation config (default: 1.0)
-- `--top_k` (int): Generation config (default: 50)
-- `--min_p` (float): Generation config (default: None)
-- `--repetition_penalty` (float): Generation config (default: 1.0)
-- `--max_completion_length` (int): Max length for the completion (default: 256)
-- `--max_prompt_length` (int): Max length for the prompt (default: 512)
-- `--beta` (float): KL Coefficient. (default: 0.04)
-- `--liger_grpo_loss_type` (str): When `--use_liger_loss True`, choose the GRPO loss variant exposed by liger-kernel 0.8.0. One of `grpo`, `bnpo`, `dr_grpo`, `dapo` (LigerFusedLinearGRPOLoss default), `cispo`, `sapo`, `luspo`. Defaults to `None`, which keeps Liger's built-in default. `dr_grpo` also requires `--max_completion_length`.
-
-</details>
-
-## Classification Finetuning
-
-The [model](src/model/modeling_cls.py) is tailored for classification tasks, such as other SequenceClassification models.
-
-For the classification task, you need to prepare the dataset in a specific format. The dataset should be a JSON file where each entry contains an image and its corresponding label. The labels should be integers starting from 0.<br>
-You can set the text in the filed `prompt` to provide a questions and options for the classification task. Also if your dataset dose not contain the `prompt` field, the script will automatically use the `USER_MESSAGE` from the [cls_dataset.py](src/dataset/cls_dataset.py).<br>
-
-**Please see the example below for the dataset format.**<br>
-
-<details>
-<summary>Example for Classification Dataset</summary>
-
-```json
-[
-  {
-    "id": "06bc8a17-bb1c-4007-8c08-92c41e2628b2",
-    "image": "image_2.jpg",
-    "prompt": "Question: What is in the image? \n Options: \n 1. A train \n 2. A bus \n 3. A car \n 4. A bicycle",
-    "label": "3",
-  }
-  ...
-]
-```
-
-**Note:** You should set the `CLASS_2_ID` variable in the [cls_dataset.py](src/dataset/cls_dataset.py).
-
-</details>
-
-<br>
-
-The dataset can contain **single/multi-image or video data**, and the model will be trained to classify the images/videos based on the provided labels.<br>
-
-For now, you can select loss from one of the following:
-
-- `cross_entropy`
-- `focal_loss`
-- `class_balanced_cross_entropy`
-- `class_balanced_focal_loss`
-
-Also you can set early stopping patience and threshold for the training.
-For example, you can set `--early_stopping_patience 5` and `--early_stopping_threshold 0.01` to stop the training if the validation loss does not improve for 5 epochs with a threshold of 0.01.
-
-Most of the training arugments are same as SFT, but few other arguments are added for classification training.<br><br>
-
-**Tip:** In models like the Qwen family, which have strong context embeddings, even a shallow nonlinearity (a 1-layer MLP) can often improve separability in the tail. This works by introducing a bit of curvature that a purely linear head cannot provide.
-
-<details>
-<summary>Training arguments</summary>
-
-- `--loss_type` (str): Loss type for classification (default: 'cross_entropy').
-- `--focal_alpha` (str): Focal Loss alpha value. If None use CrossEntropyLoss. ex '1.0,7.5' (default: None).
-- `--focal_gamma` (float): Focal Loss gamma value. (default: 0.0)
-- `--num_labels` (int): Number of labels for classification
-- `--class_balanced_beta` (float): Class Balanced beta value. (default: 0.999)
-- `--early_stopping_patience` (int): Early stopping patience (default: 0)
-- `--early_stopping_threshold` (float): Early stopping threshold (default: 0.01)
-- `--mlp_head_dim` (int): Dimension of the MLP head (default: 0)
-- `--mlp_head_dropout` (float): Dropout rate for the MLP head (default: 0.0)
-
-</details>
-
-You can run the training script using the following command:
-
-```bash
-bash scripts/finetune_cls.sh
-```
-
-#### Experimental Features
-
-- Sampler for the dataset. The trainer scripts supports the sampler for the dataset. You could make your own sampler with inherting `DistributedSampler`.
 
 ## Inference
 
-**Note:** You should use the merged weight when trained with LoRA.
+The optional Gradio demo accepts a full or merged generation checkpoint. Install the tested optional UI with `python -m pip install gradio==6.34.0`. For Qwen4 add `--trust-remote-code` after reviewing the processor code.
 
-### Gradio Infernce (WebUI)
-
-1. Install gradio
-
-```
-pip install gradio
+```bash
+PYTHONPATH=src python -m serve.app --model-path /path/to/merged --disable_flash_attention
 ```
 
-2. Launch app
+## Validation
 
-```
-python -m src.serve.app \
-    --model-path /path/to/merged/weight
-```
+See the [test guide](tests/README.md) for offline checks, sample data preparation, performance comparisons and two-GPU ZeRO-3 validation. The examples in [scripts](scripts) use your own data. All test launchers and dataset generators live in [tests](tests).
 
-You can launch gradio based demo with this command. This can also set some other generation configs like `repetition_penalty`, `temperature` etc.
+## Troubleshooting
 
-## Issue for libcudnn error
-
-```
-Could not load library libcudnn_cnn_train.so.8. Error: /usr/local/cuda-12.1/lib/libcudnn_cnn_train.so.8: undefined symbol: _ZN5cudnn3cnn34layerNormFwd_execute_internal_implERKNS_7backend11VariantPackEP11CUstream_stRNS0_18LayerNormFwdParamsERKNS1_20NormForwardOperationEmb, version libcudnn_cnn_infer.so.8
-```
-
-You could run `unset LD_LIBRARY_PATH` for this error.
-You could see this [issue](https://github.com/andimarafioti/florence2-finetuning/issues/2)
-
-## TODO
-
-- [x] Support for video data
-- [x] Add demo for multi-image and video
-- [x] Handle mixed-modality data in dataset and collator
-- [x] Support Qwen2.5-VL
-- [x] Monkey-patch liger-kernel for Qwen2.5-VL
-- [x] Update the code base to the latest transformers.
-- [x] Add DPO
-- [x] Add GRPO
-- [x] Support Qwen3-VL(non-moe)
-- [x] Support Qwen3-VL-Moe
-- [x] Support Qwen3.5
-
-## Known Issues
-
-- [libcudnn issue](#issue-for-libcudnn-error)
+| Symptom | What to check |
+| --- | --- |
+| No vision gradients | Test a batch with an image or video. Check `visual.blocks.0.attn.qkv.lora_B` after backward. A newly initialized LoRA A can have a zero gradient on the first step. ZeRO partitions gradients, so use `safe_get_full_grad` collectively. |
+| ZeRO-3 recomputation reports a shape of `[0]` | Remove overrides that force non-reentrant checkpointing. Reproduce with the two-rank test above. Try `scripts/zero2.json` if the model fits and isolate Liger with `--use_liger_kernel False`. |
+| Visual token count mismatch | Match file order and placeholders in user turns, then check the expanded length. Keep the checkpoint's original processor files. |
+| Slow training or OOM | Inspect expanded lengths, reduce the microbatch and visual budget, and check kernel warnings. CPU offload trades GPU memory for host memory and transfers. |
+| cuDNN symbol errors | Check whether `LD_LIBRARY_PATH` loads an incompatible system cuDNN ahead of the PyTorch package. |
 
 ## License
 

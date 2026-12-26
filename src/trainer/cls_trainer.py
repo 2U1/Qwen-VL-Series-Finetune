@@ -1,4 +1,3 @@
-import os
 import torch
 import torch.nn as nn
 
@@ -6,41 +5,15 @@ from transformers import Trainer
 from transformers.trainer import (
     is_sagemaker_mp_enabled,
     get_parameter_names,
-    TRAINER_STATE_NAME,
-    PREFIX_CHECKPOINT_DIR,
-    logger,
-    ExportableState,
-    SaveStrategy
+    logger
 )
 from transformers.pytorch_utils import (
     ALL_LAYERNORM_LAYERS
 )
-from transformers.trainer_utils import seed_worker
-from transformers.utils import is_datasets_available
-from torch.utils.data import DataLoader
-from torch.utils.data.distributed import DistributedSampler
-import datasets
-from typing import Optional, Callable
-from functools import partial
-from torch.utils.data import Dataset
 
-from train.train_utils import get_peft_state_non_lora_maybe_zero_3
+from train.train_utils import AdapterCheckpointMixin
 
-def maybe_zero_3(param, ignore_status=False, name=None):
-    from deepspeed import zero
-    from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
-
-    if hasattr(param, "ds_id"):
-        if param.ds_status == ZeroParamStatus.NOT_AVAILABLE:
-            if not ignore_status:
-                print(name, "no ignore status")
-        with zero.GatheredParameters([param]):
-            param = param.data.detach().cpu().clone()
-    else:
-        param = param.detach().cpu().clone()
-    return param
-
-class QwenCLSTrainer(Trainer):
+class QwenCLSTrainer(AdapterCheckpointMixin, Trainer):
 
     def __init__(self, *args, sampler=None, train_data_collator=None, eval_data_collator=None, **kwargs):
         self._custom_sampler = sampler
@@ -49,81 +22,20 @@ class QwenCLSTrainer(Trainer):
         super().__init__(*args, data_collator=self._train_data_collator,**kwargs)
     
     def get_eval_dataloader(self, eval_dataset=None):
-        dl = super().get_eval_dataloader(eval_dataset)
-        dl.collate_fn = self._eval_data_collator
-        return dl
+        # Set the collator before Accelerate wraps or caches the dataloader.
+        train_collator = self.data_collator
+        self.data_collator = self._eval_data_collator or train_collator
+        try:
+            return super().get_eval_dataloader(eval_dataset)
+        finally:
+            self.data_collator = train_collator
 
-    def get_train_dataloader(self) -> DataLoader:
-        """
-        Returns the training [`~torch.utils.data.DataLoader`].
-
-        Will use no sampler if `train_dataset` does not implement `__len__`, a random sampler (adapted to distributed
-        training if necessary) otherwise.
-
-        Subclass and override this method if you want to inject some custom behavior.
-        """
-        if self.train_dataset is None:
-            raise ValueError("Trainer: training requires a train_dataset.")
-
-        sampler = self._custom_sampler if self._custom_sampler is not None else self._get_train_sampler
-
-        return self._get_dataloader(
-            dataset=self.train_dataset,
-            description="Training",
-            batch_size=self._train_batch_size,
-            sampler_fn=sampler,
-            is_training=True,
-        )
-    
-    def _get_dataloader(
-        self,
-        dataset: Dataset,
-        description: str,
-        batch_size: int,
-        sampler_fn: Optional[Callable[[Dataset], torch.utils.data.Sampler]] = None,
-        is_training: bool = False,
-        dataloader_key: Optional[str] = None,
-    ) -> DataLoader:
-        """Create a [`~torch.utils.data.DataLoader`] from the given dataset."""
-
-        data_collator = self.data_collator
-        if is_datasets_available() and isinstance(dataset, datasets.Dataset):
-            dataset = self._remove_unused_columns(dataset, description=description)
-        else:
-            data_collator = self._get_collator_with_removed_columns(self.data_collator, description=description)
-
-        dataloader_params = {
-            "batch_size": batch_size,
-            "collate_fn": data_collator,
-            "num_workers": self.args.dataloader_num_workers,
-            "pin_memory": self.args.dataloader_pin_memory,
-            "persistent_workers": self.args.dataloader_persistent_workers,
-        }
-
-        if not isinstance(dataset, torch.utils.data.IterableDataset):
-            if sampler_fn is not None:
-                dataloader_params["sampler"] = sampler_fn(dataset)
-            dataloader_params["drop_last"] = self.args.dataloader_drop_last
-            dataloader_params["prefetch_factor"] = self.args.dataloader_prefetch_factor
-            if is_training:
-                dataloader_params["worker_init_fn"] = partial(
-                    seed_worker, num_workers=self.args.dataloader_num_workers, rank=self.args.process_index
-                )
-
-        dataloader = DataLoader(dataset, **dataloader_params)
-        
-        if isinstance(sampler_fn, DistributedSampler):
-            dataloader = self.accelerator.prepare(dataloader)
-
-        # Store the prepared dataloader for subsequent evaluations if using persistent workers.
-        if dataloader_key is not None and self.args.dataloader_persistent_workers:
-            if hasattr(self, "_eval_dataloaders"):
-                self._eval_dataloaders[dataloader_key] = dataloader
-            else:
-                self._eval_dataloaders = {dataloader_key: dataloader}
-
-        return dataloader
-
+    def _get_train_sampler(self, train_dataset=None):
+        if self._custom_sampler is None:
+            return super()._get_train_sampler(train_dataset)
+        if isinstance(self._custom_sampler, torch.utils.data.Sampler):
+            return self._custom_sampler
+        return self._custom_sampler(train_dataset if train_dataset is not None else self.train_dataset)
 
     def create_optimizer(self):
         """
@@ -249,35 +161,3 @@ class QwenCLSTrainer(Trainer):
                 logger.info(f"skipped: {skipped/2**20}M params")
 
         return self.optimizer
-    
-    def _save_checkpoint(self, model, trial):
-        # In all cases, including ddp/dp/deepspeed, self.model is always a reference to the model we
-        # want to save except FullyShardedDDP.
-        # assert unwrap_model(model) is self.model, "internal model should be a reference to self.model"
-
-        # Save model checkpoint
-        super()._save_checkpoint(model, trial)
-
-        if not self.args.lora_enable:
-            return
-
-        checkpoint_folder = f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}"
-        run_dir = self._get_output_dir(trial=trial)
-        output_dir = os.path.join(run_dir, checkpoint_folder)
-
-        non_lora = get_peft_state_non_lora_maybe_zero_3(
-            self.model.named_parameters(),
-            require_grad_only=True,
-        )
-
-        if self.args.should_save:
-            torch.save(non_lora, os.path.join(output_dir, "non_lora_state_dict.bin"))
-            self.model.base_model.config.to_json_file(os.path.join(output_dir, "config.json"))
-
-
-    # def training_step(self, model, inputs):
-    #     for name, param in model.named_parameters():
-    #         if 'visual' in name and param.requires_grad:
-    #             print(f"Training parameter {name}")
-    # 
-    #     return super().training_step(model, inputs)

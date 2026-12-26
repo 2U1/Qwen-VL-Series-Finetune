@@ -14,8 +14,11 @@ from constants import (
 
 from .data_utils import (
     get_mm_token_type_ids,
+    limit_sequence,
     get_qwen_multimodal_settings,
+    video_processor_inputs,
     pad_sequence,
+    padding_mask,
     samples_per_class_from_ids,
     use_default_system_message,
 )
@@ -51,7 +54,7 @@ def get_video_content(video_path, min_pixels, max_pixels, width, height, fps, nf
 
     if nframes is not None:
         content["nframes"] = nframes
-    else:
+    elif fps is not None:
         content["fps"] = fps
 
     if width is not None and height is not None:
@@ -82,6 +85,15 @@ class ClassificationDataset(Dataset):
         self.model_id = model_id
         self.processor = processor
         self.list_data_dict = list_data_dict
+        self.label_map = CLASS_2_ID
+        if data_args.label_map_path:
+            with open(data_args.label_map_path, encoding="utf-8") as handle:
+                self.label_map = json.load(handle)
+            if (not isinstance(self.label_map, dict) or not self.label_map
+                    or any(type(v) is not int for v in self.label_map.values())
+                    or sorted(self.label_map.values()) != list(range(len(self.label_map)))):
+                raise ValueError("label_map_path must map class names to distinct IDs from 0 to num_labels - 1.")
+
         self.data_args = data_args
         self.padding = padding
         self.image_min_pixel = data_args.image_min_pixels
@@ -94,7 +106,7 @@ class ClassificationDataset(Dataset):
         self.video_resized_h = data_args.video_resized_height
         self.fps = data_args.fps
         self.nframes = data_args.nframes
-        self.model_type, self.image_patch_size, self.return_video_metadata = get_qwen_multimodal_settings(
+        self.model_type, self.image_patch_size = get_qwen_multimodal_settings(
             self.model_id
         )
 
@@ -115,7 +127,7 @@ class ClassificationDataset(Dataset):
             
             for image_file in image_files:
                 if not os.path.exists(image_file):
-                    if not image_file.startswith("http"):
+                    if image_folder and not image_file.startswith("http"):
                         image_file = os.path.join(image_folder, image_file)
                 contents.append(get_image_content(image_file, self.image_min_pixel, self.image_max_pixel, self.image_resized_w, self.image_resized_h))
 
@@ -126,14 +138,19 @@ class ClassificationDataset(Dataset):
             if isinstance(video_files, str):
                 video_files = [video_files]
 
-            frame_paths = []
-            for video_file in video_files:
-                if not os.path.exists(video_file):
-                    if not video_file.startswith("http"):
-                        video_file = os.path.join(video_folder, video_file)
-                    frame_paths.append(video_file)
-            
-            contents.append(get_video_content(frame_paths, self.video_min_pixel, self.video_max_pixel, self.video_resized_w, self.video_resized_h, self.fps, self.nframes))
+            paths = [
+                os.path.join(video_folder, path)
+                if video_folder and not os.path.exists(path) and not path.startswith("http") else path
+                for path in video_files
+            ]
+            # A sequence of frame files represents one video.
+            if all(path.lower().endswith((".jpg", ".jpeg", ".png", ".webp")) for path in paths):
+                paths = [paths]
+            for path in paths:
+                contents.append(get_video_content(
+                    path, self.video_min_pixel, self.video_max_pixel, self.video_resized_w,
+                    self.video_resized_h, self.fps, self.nframes,
+                ))
 
         if "prompt" in sources:
             text_content = {"type": "text", "text": sources["prompt"]}
@@ -149,60 +166,36 @@ class ClassificationDataset(Dataset):
             system_message = {"role": "system", "content": SYSTEM_MESSAGE}
             user_prompt.insert(0, system_message)
 
-        text = self.processor.apply_chat_template(
-            user_prompt, tokenize=False, add_generation_prompt=True
+        if self.model_type == "qwen4_moe":
+            prompt = {"input_ids": self.processor.apply_chat_template(
+                user_prompt, tokenize=True, add_generation_prompt=True, enable_thinking=False,
+            )}
+        else:
+            prompt = {"text": self.processor.apply_chat_template(
+                user_prompt, tokenize=False, add_generation_prompt=True,
+            )}
+
+        image_inputs, video_inputs = process_vision_info(
+            user_prompt, return_video_metadata=True, image_patch_size=self.image_patch_size,
         )
-
-        image_inputs, video_inputs, video_kwargs = process_vision_info(
-            user_prompt,
-            return_video_kwargs=True,
-            return_video_metadata=self.return_video_metadata,
-            image_patch_size=self.image_patch_size,
-        )
-        video_metadata = None
-        if video_inputs is not None and self.return_video_metadata:
-            video_inputs, video_metadata = zip(*video_inputs)
-            video_inputs = list(video_inputs)
-            video_metadata = list(video_metadata)
-
-        video_kwargs = {
-            key: value
-            for key, value in video_kwargs.items()
-            if value is not None and value != []
-        }
-
-        processor_kwargs = {
-            "return_tensors": "pt",
-            "do_resize": False,
-            **video_kwargs,
-        }
-        if video_metadata is not None:
-            processor_kwargs["video_metadata"] = video_metadata
-
         data_dict = self.processor(
-            text=text,
-            images=image_inputs,
-            videos=video_inputs,
-            **processor_kwargs,
+            **prompt, images=image_inputs, return_tensors="pt", do_resize=False,
+            **(video_processor_inputs(video_inputs) if video_inputs else {}),
         )
         mm_token_type_ids = get_mm_token_type_ids(data_dict, data_dict["input_ids"])
 
-        labels = [torch.tensor(CLASS_2_ID[sources["label"]], dtype=torch.long)]
+        labels = [torch.tensor(self.label_map[sources["label"]], dtype=torch.long)]
 
-        # eos_token_id = processor.tokenizer.convert_tokens_to_ids(DEFAULT_IM_END_TOKEN)
-        # input_ids, labels = truncate_sequence(input_ids, labels, self.max_length, eos_token_id)
-
-        attention_mask = (data_dict['input_ids'] > -1000000).to(torch.long)
-
+        attention_mask = torch.ones_like(data_dict["input_ids"])
         data_dict['labels'] = labels
         data_dict['attention_mask'] = attention_mask
         data_dict['mm_token_type_ids'] = mm_token_type_ids
 
-        for key, value in data_dict.items():  # cast data dtype for paligemma
+        for key, value in data_dict.items():
             if torch.is_tensor(value) and torch.is_floating_point(value):
                 data_dict[key] = value.to(self.compute_dtype)
         
-        return data_dict
+        return limit_sequence(data_dict, getattr(self.data_args, "max_seq_length", None), self.processor, i)
 
 class DataCollatorForClassificationDataset(object):
     """Collate examples for supervised fine-tuning."""
@@ -245,7 +238,7 @@ class DataCollatorForClassificationDataset(object):
             batch_mm_token_type_ids, padding_side=self.padding_side, padding_value=0
         )
 
-        attention_mask = input_ids != self.pad_token_id
+        attention_mask = padding_mask(batch_input_ids, self.padding_side)
 
         data_dict = {
             'input_ids': input_ids,
@@ -281,15 +274,15 @@ def make_classification_data_module(model_id, processor, data_args):
     )
     train_data_collator = DataCollatorForClassificationDataset(pad_token_id=processor.tokenizer.pad_token_id, padding_side="left")
 
-    labels_list = [CLASS_2_ID[s["label"]] for s in cls_dataset.list_data_dict]
+    labels_list = [cls_dataset.label_map[s["label"]] for s in cls_dataset.list_data_dict]
 
     samples_per_class = samples_per_class_from_ids(
-        labels_list, num_classes=len(CLASS_2_ID)
+        labels_list, num_classes=len(cls_dataset.label_map)
     )
 
     if data_args.eval_path is not None:
         eval_data_args = copy.deepcopy(data_args)
-        eval_data_args.image_folder = data_args.eval_image_folder
+        eval_data_args.image_folder = data_args.eval_image_folder or data_args.image_folder
         eval_data_args.data_path = data_args.eval_path
         eval_ds = ClassificationDataset(
             data_path=eval_data_args.data_path, processor=processor, data_args=eval_data_args, model_id=model_id

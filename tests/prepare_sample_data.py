@@ -6,13 +6,14 @@ Supported tasks:
 - classification: generic image classification samples in the sequence-classification format.
 
 Usage:
-    python prepare_sample_data.py
-    python prepare_sample_data.py --task classification --num_samples 50
+    python tests/prepare_sample_data.py
+    python tests/prepare_sample_data.py --task classification --num_samples 50
 """
 import argparse
 from collections import Counter
 import json
 import os
+from pathlib import Path
 
 from datasets import ClassLabel, load_dataset
 
@@ -49,7 +50,7 @@ def format_classification_prompt(label_names):
 
 def prepare_sft_samples(args, image_dir):
     print(f"Downloading TextVQA dataset (streaming, {args.num_samples} samples)...")
-    dataset = load_dataset("textvqa", split=args.split, streaming=True)
+    dataset = load_dataset("facebook/textvqa", split=args.split, streaming=True)
 
     samples = []
     for idx, item in enumerate(dataset):
@@ -125,8 +126,6 @@ def prepare_classification_samples(args, image_dir):
             ensure_ascii=False,
         )
 
-    dataset = load_dataset(dataset_name, split=args.split, streaming=True)
-    dataset = dataset.shuffle(seed=args.seed, buffer_size=args.shuffle_buffer_size)
     samples = []
     saved_label_counter = Counter()
     seen_labels = set()
@@ -177,13 +176,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--task", type=str, choices=["sft", "classification"], default="sft")
     parser.add_argument("--num_samples", type=int, default=100)
-    parser.add_argument("--output_dir", type=str, default="data")
+    parser.add_argument("--output_dir", type=Path, default=None)
     parser.add_argument("--split", type=str, default="train")
-    parser.add_argument("--classification_dataset", type=str, default="beans")
+    parser.add_argument("--classification_dataset", type=str, default="AI-Lab-Makerere/beans")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--shuffle_buffer_size", type=int, default=1000)
     parser.add_argument("--disable_class_coverage", action="store_true")
     args = parser.parse_args()
+    if args.num_samples < 1:
+        parser.error("--num_samples must be positive")
+    if args.output_dir is None:
+        args.output_dir = Path(__file__).resolve().parent / "data" / args.task
     args.ensure_class_coverage = not args.disable_class_coverage
 
     image_dir = os.path.join(args.output_dir, "images")
@@ -195,19 +198,19 @@ def main():
         dataset_path, label_map_path, class_names = prepare_sft_samples(args, image_dir)
         saved_label_counter = None
 
-    print(f"\nDone! Samples saved.")
+    print("\nDone! Samples saved.")
     print(f"  Task: {args.task}")
     print(f"  Images: {image_dir}/")
     print(f"  Dataset: {dataset_path}")
     if label_map_path is not None:
-        print(f"  Label map: {label_map_path}")
+        print(f"  --label_map_path {label_map_path} --num_labels {len(class_names)}")
     if class_names is not None:
         print(f"  Num classes: {len(class_names)}")
         print(f"  Classes: {class_names}")
     if saved_label_counter is not None:
         print(f"  Saved classes: {sorted(saved_label_counter)}")
         print(f"  Saved class counts: {dict(saved_label_counter)}")
-    print(f"\nUsage in training script:")
+    print("\nUsage in training script")
     print(f"  --data_path {dataset_path}")
     print(f"  --image_folder {image_dir}")
 

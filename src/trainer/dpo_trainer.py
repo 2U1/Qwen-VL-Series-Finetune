@@ -1,7 +1,5 @@
-import os
 import torch
 from torch import nn
-from pathlib import Path
 import torch.nn.functional as F
 from typing import Union
 
@@ -9,11 +7,7 @@ import trl.import_utils as trl_import_utils
 from transformers.trainer import (
     is_sagemaker_mp_enabled,
     get_parameter_names,
-    TRAINER_STATE_NAME,
-    PREFIX_CHECKPOINT_DIR,
-    logger,
-    ExportableState,
-    SaveStrategy
+    logger
 )
 from transformers.pytorch_utils import (
     ALL_LAYERNORM_LAYERS
@@ -33,23 +27,9 @@ _normalize_trl_optional_flags()
 
 from trl import DPOTrainer
 from trl.trainer.utils import pad_to_length, flush_left, selective_log_softmax
-from train.train_utils import get_peft_state_non_lora_maybe_zero_3
+from train.train_utils import AdapterCheckpointMixin
 
-def maybe_zero_3(param, ignore_status=False, name=None):
-    from deepspeed import zero
-    from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
-
-    if hasattr(param, "ds_id"):
-        if param.ds_status == ZeroParamStatus.NOT_AVAILABLE:
-            if not ignore_status:
-                print(name, "no ignore status")
-        with zero.GatheredParameters([param]):
-            param = param.data.detach().cpu().clone()
-    else:
-        param = param.detach().cpu().clone()
-    return param
-
-class QwenDPOTrainer(DPOTrainer):
+class QwenDPOTrainer(AdapterCheckpointMixin, DPOTrainer):
 
     def __init__(self, *args, **kwargs):
         super(QwenDPOTrainer, self).__init__(*args, **kwargs)
@@ -115,7 +95,7 @@ class QwenDPOTrainer(DPOTrainer):
 
         num_examples = batch['prompt_input_ids'].shape[0]
         
-        concatenated_batch = self.concatenated_inputs(batch, padding_value=self.padding_value)
+        concatenated_batch = self.concatenated_inputs(batch, padding_value=self.pad_token_id)
 
         model_kwargs = {}
 
@@ -159,22 +139,20 @@ class QwenDPOTrainer(DPOTrainer):
 
         model_kwargs["attention_mask"] = attention_mask
 
-        outputs = model(input_ids, **model_kwargs)
-        logits = outputs.logits
-
         labels = torch.roll(input_ids, shifts=-1, dims=1)
         loss_mask = torch.roll(loss_mask, shifts=-1, dims=1).bool()
 
-        if logits.shape[:2] != labels.shape[:2]:
-            # for llava, the returned logits include the image tokens (placed before the text tokens)
-            seq_len = labels.shape[1]
-            logits = logits[:, -seq_len:]
+        # Skip columns with no chosen/rejected targets in any row.
+        keep = loss_mask.any(dim=0).nonzero(as_tuple=True)[0]
+        labels = labels.index_select(1, keep)
+        loss_mask = loss_mask.index_select(1, keep)
+        outputs = model(input_ids, logits_to_keep=keep, use_cache=False, **model_kwargs)
+        logits = outputs.logits
 
         # Compute the log probabilities of the labels
         labels[~loss_mask] = 0  # dummy token; we'll ignore the losses on these tokens later
         per_token_logps = selective_log_softmax(logits, labels)
         per_token_logps[~loss_mask] = 0
-        per_token_logps = torch.roll(per_token_logps, shifts=1, dims=1)
 
         all_logps = per_token_logps.sum(-1)
 
@@ -194,11 +172,11 @@ class QwenDPOTrainer(DPOTrainer):
         if self.args.rpo_alpha is not None:
             # Only use the chosen logits for the RPO loss
             chosen_logits = logits[:num_examples]
-            chosen_labels = labels[:num_examples]
+            chosen_labels = labels[:num_examples].masked_fill(~loss_mask[:num_examples], -100)
 
             # Compute the log probabilities of the labels
             output["nll_loss"] = F.cross_entropy(
-                torch.flatten(chosen_logits, end_dim=1), torch.flatten(chosen_labels, end_dim=1), ignore_index=0
+                torch.flatten(chosen_logits, end_dim=1), torch.flatten(chosen_labels, end_dim=1), ignore_index=-100
             )
 
         if "ipo" in self.loss_type:
@@ -317,23 +295,3 @@ class QwenDPOTrainer(DPOTrainer):
                 logger.info(f"skipped: {skipped/2**20}M params")
 
         return self.optimizer
-
-
-    def _save_checkpoint(self, model, trial):
-        super()._save_checkpoint(model, trial)
-
-        if not self.args.lora_enable:
-            return
-
-        checkpoint_folder = f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}"
-        run_dir = self._get_output_dir(trial=trial)
-        output_dir = os.path.join(run_dir, checkpoint_folder)
-
-        non_lora = get_peft_state_non_lora_maybe_zero_3(
-            self.model.named_parameters(),
-            require_grad_only=True,
-        )
-
-        if self.args.should_save:
-            torch.save(non_lora, os.path.join(output_dir, "non_lora_state_dict.bin"))
-            self.model.base_model.config.to_json_file(os.path.join(output_dir, "config.json"))

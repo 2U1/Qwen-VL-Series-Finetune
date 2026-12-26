@@ -1,5 +1,4 @@
 import copy
-import os
 from typing import Dict
 import torch
 import transformers
@@ -9,24 +8,21 @@ from torch.utils.data import Dataset
 from params import DataArguments
 from constants import (
     IGNORE_INDEX,
-    DEFAULT_IM_START_TOKEN,
-    DEFAULT_IM_END_TOKEN,
     DEFAULT_IMAGE_TOKEN,
     DEFAULT_VIDEO_TOKEN,
-    SYSTEM_MESSAGE,
 )
 
+from .chat import chat_pairs, validate_reasoning
+from .qwen4 import sft_sample
 from .data_utils import (
-    chat_template_uses_reasoning_prefill,
-    format_assistant_response,
-    get_image_info,
+    load_media,
     get_mm_token_type_ids,
     get_qwen_multimodal_settings,
-    get_video_info,
-    llava_to_openai,
-    model_supports_optional_reasoning,
+    video_processor_inputs,
     pad_sequence,
-    use_default_system_message,
+    padding_mask,
+    limit_sequence,
+    validate_conversations,
 )
 
 class SupervisedDataset(Dataset):
@@ -51,146 +47,42 @@ class SupervisedDataset(Dataset):
         self.list_data_dict = list_data_dict
         self.data_args = data_args
         self.padding = padding
-        self.image_min_pixel = data_args.image_min_pixels
-        self.image_max_pixel = data_args.image_max_pixels
-        self.video_min_pixel = data_args.video_min_pixels
-        self.video_max_pixel = data_args.video_max_pixels
-        self.image_resized_w = data_args.image_resized_width
-        self.image_resized_h = data_args.image_resized_height
-        self.video_resized_w = data_args.video_resized_width
-        self.video_resized_h = data_args.video_resized_height
-        self.fps = data_args.fps
-        self.nframes = data_args.nframes
-
-        self.model_type, self.image_patch_size, self.return_video_metadata = get_qwen_multimodal_settings(
+        self.max_length = getattr(data_args, "max_seq_length", None)
+        self.model_type, self.image_patch_size = get_qwen_multimodal_settings(
             self.model_id
         )
-        self.reasoning_supported = chat_template_uses_reasoning_prefill(self.processor, self.model_type)
-        self.use_reasoning_prefill = self.data_args.enable_reasoning and self.reasoning_supported
-        self.optional_reasoning_supported = model_supports_optional_reasoning(self.model_type)
-        if self.data_args.enable_reasoning and not self.reasoning_supported:
-            raise ValueError(
-                f"`enable_reasoning` is only supported for Qwen3-VL Thinking or Qwen3.5 models with official reasoning chat templates. "
-                f"Current model_type={self.model_type!r} does not qualify."
-            )
+        validate_reasoning(self.processor, self.model_type, self.data_args)
 
     def __len__(self):
         return len(self.list_data_dict)
 
     def __getitem__(self, i) -> Dict[str, torch.Tensor]:
         sources = self.list_data_dict[i]
-
-        is_video = False
+        validate_conversations(sources, i)
 
         processor = self.processor
-        if "image" in sources:
-            videos = None
-            grid_key = "image_grid_thw"
-            pixel_key = "pixel_values"
+        images, videos = load_media(sources, self.data_args, self.image_patch_size)
+        is_video = videos is not None
+        grid_key = "video_grid_thw" if is_video else "image_grid_thw"
+        pixel_key = "pixel_values_videos" if is_video else "pixel_values"
 
-            image_files = sources["image"]
-            image_folder = self.data_args.image_folder
-
-            if isinstance(image_files, str):
-                image_files = [image_files]
-
-            images = []
-
-            for image_file in image_files:
-                if not os.path.exists(image_file):
-                    if not image_file.startswith("http"):
-                        image_file = os.path.join(image_folder, image_file)
-                image_input = get_image_info(
-                        image_file, 
-                        self.image_min_pixel, 
-                        self.image_max_pixel, 
-                        self.image_resized_w, 
-                        self.image_resized_h, 
-                        self.image_patch_size
-                    )
-                images.append(image_input)
-
-        elif "video" in sources:
-            is_video = True
-            images=None
-            grid_key = "video_grid_thw"
-            pixel_key = "pixel_values_videos"
-
-            video_files = sources["video"]
-            video_folder = self.data_args.image_folder
-
-            if isinstance(video_files, str):
-                video_files = [video_files]
-
-            videos = []
-            for video_file in video_files:
-                if not os.path.exists(video_file):
-                    if not video_file.startswith("http"):
-                        video_file = os.path.join(video_folder, video_file)
-                video_input, video_kwargs = get_video_info(
-                    video_file, 
-                    self.video_min_pixel, 
-                    self.video_max_pixel, 
-                    self.video_resized_w, 
-                    self.video_resized_h, 
-                    self.data_args.fps,
-                    self.image_patch_size,
-                    return_video_metadata=self.return_video_metadata
-                )
-                videos.append(video_input)
-        else:
-            grid_key = None
-            pixel_key = None
-            images=None
-            videos=None
-
-        sources = copy.deepcopy(llava_to_openai(sources['conversations'], is_video=is_video))
+        if self.model_type == "qwen4_moe":
+            result = sft_sample(processor, sources, self.data_args, images, videos)
+            return limit_sequence(result, self.max_length, processor, i, supervised=True)
 
         all_input_ids = []
         all_labels = []
         all_mm_token_type_ids = []
         all_pixel_values = []
         all_image_grid_thw = []
-        all_second_gird = []
+        all_second_grid = []
 
         image_curr_count = 0
         video_curr_count = 0
         
-        # Qwen2-VL uses a default system message so I've added this.
-        # Qwen3-Vl does not use a system message by default.
-        if len(SYSTEM_MESSAGE) > 0 and use_default_system_message(self.model_type):
-            system_message = f"{DEFAULT_IM_START_TOKEN}system\n{SYSTEM_MESSAGE}{DEFAULT_IM_END_TOKEN}\n"
-            system_message_input_ids = processor.tokenizer(system_message, add_special_tokens=False, return_tensors='pt')['input_ids']
-            system_labels = torch.full_like(system_message_input_ids, IGNORE_INDEX)
-
-            all_input_ids.append(system_message_input_ids.squeeze(0))
-            all_labels.append(system_labels.squeeze(0))
-            all_mm_token_type_ids.append(torch.zeros_like(system_message_input_ids, dtype=torch.long).squeeze(0))
-
-        for _, j in enumerate(range(0, len(sources), 2)):
-            user_input = sources[j]
-            gpt_response = sources[j + 1]
-            has_reasoning = isinstance(gpt_response.get("reasoning"), str) and gpt_response["reasoning"].strip()
-            if self.data_args.enable_reasoning and self.reasoning_supported and not self.optional_reasoning_supported and not has_reasoning:
-                raise ValueError(
-                    "When `--enable_reasoning True` is used with Qwen3-VL Thinking, every assistant turn must include a non-empty `reasoning` field."
-                )
-            use_reasoning_prefill = self.use_reasoning_prefill and has_reasoning
-            use_closed_think_prefill = self.optional_reasoning_supported and not use_reasoning_prefill
-            assistant_prefill, assistant_content = format_assistant_response(
-                gpt_response["content"],
-                gpt_response.get("reasoning"),
-                enable_reasoning=self.data_args.enable_reasoning,
-                use_reasoning_prefill=use_reasoning_prefill,
-                use_closed_think_prefill=use_closed_think_prefill,
-            )
-
-            user_input = (
-                f"{DEFAULT_IM_START_TOKEN}{user_input['role']}\n{user_input['content']}{DEFAULT_IM_END_TOKEN}\n"
-                f"{DEFAULT_IM_START_TOKEN}{gpt_response['role']}\n{assistant_prefill}"
-            )
-            gpt_response = f"{assistant_content}{DEFAULT_IM_END_TOKEN}\n"
-
+        for user_input, gpt_response in chat_pairs(
+            processor, self.model_type, self.data_args, sources["conversations"], is_video
+        ):
             if DEFAULT_IMAGE_TOKEN in user_input:
                 num_images = user_input.count(DEFAULT_IMAGE_TOKEN)
                 # Slice the images list to get the images for the current turn.
@@ -204,47 +96,13 @@ class SupervisedDataset(Dataset):
 
             elif DEFAULT_VIDEO_TOKEN in user_input:
                 num_videos = user_input.count(DEFAULT_VIDEO_TOKEN)
-                # Slice the videos list to get the videos for the current turn.
-                videos_for_this_turn = videos[video_curr_count : video_curr_count + num_videos]
-                if self.model_type == "qwen2_5_vl":
-                    inputs = processor(
-                        text=[user_input], 
-                        images=images, 
-                        videos=videos_for_this_turn, 
-                        padding=False, 
-                        do_resize=False, 
-                        return_tensors='pt', 
-                        **video_kwargs
-                    )
-                    prompt_mm_token_type_ids = get_mm_token_type_ids(inputs, inputs["input_ids"])
-                    all_second_gird.extend(inputs["second_per_grid_ts"])
-                elif self.model_type in {"qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe"}:
-                    videos_for_this_turn = videos[video_curr_count : video_curr_count + num_videos]
-                    video_datas_for_turn, video_metadatas_for_turn = zip(*videos_for_this_turn)
-                    video_datas_for_turn = list(video_datas_for_turn)
-                    video_metadatas_for_turn = list(video_metadatas_for_turn)
-
-                    inputs = processor(
-                        text=[user_input],
-                        images=images,
-                        videos=video_datas_for_turn,
-                        padding=False,
-                        do_resize=False,
-                        return_tensors='pt',
-                        **video_kwargs,
-                        video_metadata=video_metadatas_for_turn,
-                    )
-                    prompt_mm_token_type_ids = get_mm_token_type_ids(inputs, inputs["input_ids"])
-                else:
-                    inputs = processor(
-                        text=[user_input], 
-                        images=images, 
-                        videos=videos_for_this_turn, 
-                        padding=False, 
-                        do_resize=False, 
-                        return_tensors='pt'
-                    )
-                    prompt_mm_token_type_ids = get_mm_token_type_ids(inputs, inputs["input_ids"])
+                inputs = processor(
+                    text=[user_input], padding=False, do_resize=False, return_tensors="pt",
+                    **video_processor_inputs(videos[video_curr_count : video_curr_count + num_videos]),
+                )
+                prompt_mm_token_type_ids = get_mm_token_type_ids(inputs, inputs["input_ids"])
+                if "second_per_grid_ts" in inputs:
+                    all_second_grid.extend(inputs["second_per_grid_ts"])
                 prompt_input_ids = inputs['input_ids']
                 all_pixel_values.append(inputs[pixel_key])
                 all_image_grid_thw.append(inputs[grid_key])
@@ -277,10 +135,7 @@ class SupervisedDataset(Dataset):
         labels = torch.cat(all_labels, dim=0).to(torch.long)
         mm_token_type_ids = torch.cat(all_mm_token_type_ids, dim=0).to(torch.long)
 
-        # eos_token_id = processor.tokenizer.convert_tokens_to_ids(DEFAULT_IM_END_TOKEN)
-        # input_ids, labels = truncate_sequence(input_ids, labels, self.max_length, eos_token_id)
-
-        attention_mask = (input_ids > -1000000).to(torch.long)
+        attention_mask = torch.ones_like(input_ids)
 
         data_dict = dict(
             input_ids=input_ids,
@@ -289,17 +144,16 @@ class SupervisedDataset(Dataset):
             mm_token_type_ids=mm_token_type_ids,
         )
 
-        if pixel_key and grid_key:
+        if all_pixel_values:
             pixel_values = torch.cat(all_pixel_values, dim=0)
             image_thw = torch.cat(all_image_grid_thw, dim=0)
             data_dict[pixel_key] = pixel_values
             data_dict[grid_key] = image_thw
 
-        if len(all_second_gird) > 0:
-            second_gird = all_second_gird
-            data_dict["second_per_grid_ts"] = second_gird
+        if len(all_second_grid) > 0:
+            data_dict["second_per_grid_ts"] = all_second_grid
 
-        return data_dict
+        return limit_sequence(data_dict, self.max_length, processor, i, supervised=True)
 
 class DataCollatorForSupervisedDataset(object):
     """Collate examples for supervised fine-tuning."""
@@ -337,7 +191,7 @@ class DataCollatorForSupervisedDataset(object):
             batch_input_ids, padding_side='right', padding_value=self.pad_token_id
         )
 
-        attention_mask = input_ids != self.pad_token_id
+        attention_mask = padding_mask(batch_input_ids)
         labels = pad_sequence(batch_label_ids, padding_side='right', padding_value=IGNORE_INDEX)
         mm_token_type_ids = pad_sequence(batch_mm_token_type_ids, padding_side='right', padding_value=0)
 
@@ -372,10 +226,12 @@ def make_supervised_data_module(model_id, processor, data_args):
     )
     eval_dataset = None
     if data_args.eval_path is not None:
+        eval_args = copy.copy(data_args)
+        eval_args.image_folder = data_args.eval_image_folder or data_args.image_folder
         eval_dataset = SupervisedDataset(
               data_path=data_args.eval_path,
               processor=processor,
-              data_args=data_args,
+              data_args=eval_args,
               model_id=model_id
           )
         

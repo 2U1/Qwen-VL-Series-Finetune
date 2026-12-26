@@ -3,10 +3,9 @@ from peft import PeftModel
 import torch
 from transformers import (
     BitsAndBytesConfig, 
-    AutoProcessor, 
     AutoConfig, 
 )
-from model.load_model import load_qwen_vl_generation_model
+from model.load_model import load_qwen_processor, load_qwen_vl_generation_model
 import warnings
 import os
 import importlib
@@ -24,13 +23,14 @@ def disable_torch_init():
 # This code is borrowed from LLaVA
 def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, load_4bit=False, 
                           device_map="auto", device="cuda", use_flash_attn=False, **kwargs):
-    kwargs = {"device_map": device_map}
+    trust_remote_code = kwargs.pop("trust_remote_code", False)
+    kwargs["device_map"] = device_map
     
     if device != "cuda":
         kwargs['device_map'] = {"":device}
     
     if load_8bit:
-        kwargs['load_in_8bit'] = True
+        kwargs['quantization_config'] = BitsAndBytesConfig(load_in_8bit=True)
     elif load_4bit:
         kwargs['quantization_config'] = BitsAndBytesConfig(
             load_in_4bit=True,
@@ -39,7 +39,7 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
             bnb_4bit_quant_type='nf4'
         )
     else:
-        kwargs['torch_dtype'] = torch.float16
+        kwargs.setdefault('dtype', 'auto')
 
     if use_flash_attn:
         kwargs['attn_implementation'] = 'flash_attention_2'
@@ -50,7 +50,7 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
         lora_cfg_pretrained = AutoConfig.from_pretrained(model_path)
         if hasattr(lora_cfg_pretrained, 'quantization_config'):
             del lora_cfg_pretrained.quantization_config
-        processor = AutoProcessor.from_pretrained(model_base)
+        processor = load_qwen_processor(model_base, trust_remote_code=trust_remote_code)
         print('Loading base Qwen-VL model...')
         model = load_qwen_vl_generation_model(
             model_base,
@@ -64,13 +64,27 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
             model.lm_head.weight = torch.nn.Parameter(torch.empty(token_num, tokem_dim, device=model.device, dtype=model.dtype))
             model.model.embed_tokens.weight = torch.nn.Parameter(torch.empty(token_num, tokem_dim, device=model.device, dtype=model.dtype))
 
-        print('Loading additional Qwen2-VL weights...')
-        non_lora_trainables = torch.load(os.path.join(model_path, 'non_lora_state_dict.bin'), map_location='cpu')
+        print('Loading trained non-LoRA weights...')
+        non_lora_trainables = torch.load(os.path.join(model_path, 'non_lora_state_dict.bin'), map_location='cpu', weights_only=True)
         non_lora_trainables = {(k[11:] if k.startswith('base_model.') else k): v for k, v in non_lora_trainables.items()}
         if any(k.startswith('model.model.') for k in non_lora_trainables):
             non_lora_trainables = {(k[6:] if k.startswith('model.') else k): v for k, v in non_lora_trainables.items()}
-        model.load_state_dict(non_lora_trainables, strict=False)
-    
+        # `strict=False` is required here (the LoRA weights are loaded separately), but it
+        # also silently swallows every key that does not line up with the model. Those keys
+        # are trained weights -- typically the visual merger saved by `--freeze_merger
+        # False` -- so dropping them produces a model that quietly runs with the untrained
+        # base module and reports no error at all. Fail loudly instead.
+        non_lora_trainables = {k.replace(".base_layer.", "."): v for k, v in non_lora_trainables.items()}
+        load_result = model.load_state_dict(non_lora_trainables, strict=False)
+        if load_result.unexpected_keys:
+            preview = ', '.join(sorted(load_result.unexpected_keys)[:8])
+            raise RuntimeError(
+                f"{len(load_result.unexpected_keys)} of {len(non_lora_trainables)} tensors in "
+                f"non_lora_state_dict.bin match no parameter or buffer of the model and would "
+                f"have been discarded silently: {preview}. The merged model would keep the "
+                f"untrained weights for those modules."
+            )
+
         print('Loading LoRA weights...')
         model = PeftModel.from_pretrained(model, model_path)
 
@@ -81,7 +95,7 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
 
     else:
         print(f"Loading model from {model_path} as a standard model. Adapter files were not found, so it can't be merged")
-        processor = AutoProcessor.from_pretrained(model_path)
+        processor = load_qwen_processor(model_path, trust_remote_code=trust_remote_code)
         config = AutoConfig.from_pretrained(model_path)
 
         model = load_qwen_vl_generation_model(

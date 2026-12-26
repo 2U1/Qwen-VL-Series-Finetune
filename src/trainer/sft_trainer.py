@@ -1,18 +1,13 @@
-import os
 import torch
 import torch.nn as nn
-from typing import Optional, List, Union, Dict, Any
+from typing import Optional, List, Dict
 from dataclasses import dataclass
 
 from transformers import Trainer, GenerationConfig
 from transformers.trainer import (
     is_sagemaker_mp_enabled,
     get_parameter_names,
-    TRAINER_STATE_NAME,
-    PREFIX_CHECKPOINT_DIR,
     logger,
-    ExportableState,
-    SaveStrategy,
     has_length,
 )
 from transformers.pytorch_utils import (
@@ -20,24 +15,17 @@ from transformers.pytorch_utils import (
 )
 from transformers.trainer_utils import EvalLoopOutput
 from torch.utils.data import DataLoader
-from train.train_utils import get_peft_state_maybe_zero_3, get_peft_state_non_lora_maybe_zero_3
+from train.train_utils import AdapterCheckpointMixin
 
 from constants import IGNORE_INDEX
 
 
-def maybe_zero_3(param, ignore_status=False, name=None):
-    from deepspeed import zero
-    from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
-
-    if hasattr(param, "ds_id"):
-        if param.ds_status == ZeroParamStatus.NOT_AVAILABLE:
-            if not ignore_status:
-                print(name, "no ignore status")
-        with zero.GatheredParameters([param]):
-            param = param.data.detach().cpu().clone()
-    else:
-        param = param.detach().cpu().clone()
-    return param
+def assistant_logits_inputs(inputs):
+    """Use the native 2-D logits mask, pairing each hidden state with its next token."""
+    labels = inputs["labels"]
+    targets = nn.functional.pad(labels[:, 1:], (0, 1), value=IGNORE_INDEX)
+    keep = targets.ne(IGNORE_INDEX)
+    return {**inputs, "logits_to_keep": keep, "shift_labels": targets[keep]}
 
 
 @dataclass
@@ -47,12 +35,18 @@ class GenerativeEvalPrediction:
     references: List[str]
 
 
-class QwenSFTTrainer(Trainer):
+class QwenSFTTrainer(AdapterCheckpointMixin, Trainer):
 
-    def __init__(self, *args, **kwargs):
-        super(QwenSFTTrainer, self).__init__(*args, **kwargs)
-        # processing_class is set by parent Trainer from the constructor argument
-        # We can access it via self.processing_class (same as processor)
+    def _loss_inputs(self, inputs):
+        if (self.args.assistant_only_logits and self.label_smoother is None
+                and self.compute_loss_func is None and "labels" in inputs and "logits_to_keep" not in inputs):
+            return assistant_logits_inputs(inputs)
+        return inputs
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        if not return_outputs:
+            inputs = self._loss_inputs(inputs)
+        return super().compute_loss(model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch)
 
     def create_optimizer(self):
         """
@@ -154,32 +148,11 @@ class QwenSFTTrainer(Trainer):
 
         return self.optimizer
 
-    def _save_checkpoint(self, model, trial):
-        # In all cases, including ddp/dp/deepspeed, self.model is always a reference to the model we
-        # want to save except FullyShardedDDP.
-        # assert unwrap_model(model) is self.model, "internal model should be a reference to self.model"
-
-        super()._save_checkpoint(model, trial)
-
-        if not self.args.lora_enable:
-            return
-
-        checkpoint_folder = f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}"
-        run_dir = self._get_output_dir(trial=trial)
-        output_dir = os.path.join(run_dir, checkpoint_folder)
-
-        non_lora = get_peft_state_non_lora_maybe_zero_3(
-            self.model.named_parameters(),
-            require_grad_only=True,
-        )
-
-
-        if self.args.should_save:
-            torch.save(non_lora, os.path.join(output_dir, "non_lora_state_dict.bin"))
-            self.model.base_model.config.to_json_file(os.path.join(output_dir, "config.json"))
-
     def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys=None):
-        labels = inputs.get("labels") if "labels" in inputs else None
+        inputs = self._prepare_inputs(inputs)
+        if prediction_loss_only:
+            inputs = self._loss_inputs(inputs)
+        labels = inputs.get("labels")
 
         with torch.no_grad():
             outputs = model(**inputs)
@@ -205,20 +178,15 @@ class QwenSFTTrainer(Trainer):
             prompt_ids: tensor of prompt token ids (question part only)
             reference_text: decoded answer text
         """
-        # Find where labels are not IGNORE_INDEX (answer starts)
-        label_mask = labels != IGNORE_INDEX
-
-        if label_mask.any():
-            answer_start_idx = label_mask.nonzero(as_tuple=True)[0][0].item()
-        else:
-            # No answer found, use full input as prompt
-            answer_start_idx = len(input_ids)
-
-        # Extract prompt (everything before answer)
-        prompt_ids = input_ids[:answer_start_idx]
-
-        # Extract reference answer
-        answer_ids = labels[label_mask]
+        # Evaluate the final assistant turn, keeping earlier messages and their media.
+        valid = labels.ne(IGNORE_INDEX)
+        positions = valid.nonzero(as_tuple=True)[0]
+        if not len(positions):
+            return input_ids, ""
+        gaps = (positions[1:] != positions[:-1] + 1).nonzero(as_tuple=True)[0]
+        start = positions[gaps[-1] + 1] if len(gaps) else positions[0]
+        prompt_ids = input_ids[:start]
+        answer_ids = labels[start:positions[-1] + 1]
         reference_text = tokenizer.decode(answer_ids, skip_special_tokens=True)
 
         return prompt_ids, reference_text
@@ -250,11 +218,11 @@ class QwenSFTTrainer(Trainer):
             device=device
         )
 
-        # Right padding (Qwen uses right padding)
+        # Decoder-only generation reads the last position of every row.
         for i, prompt in enumerate(batch_prompt_ids):
             prompt_len = len(prompt)
-            padded_prompts[i, :prompt_len] = prompt
-            attention_masks[i, :prompt_len] = 1
+            padded_prompts[i, -prompt_len:] = prompt
+            attention_masks[i, -prompt_len:] = 1
 
         gen_inputs = {
             "input_ids": padded_prompts,
@@ -269,7 +237,7 @@ class QwenSFTTrainer(Trainer):
             )
             for i, prompt in enumerate(batch_prompt_ids):
                 prompt_len = len(prompt)
-                padded_mm_token_type_ids[i, :prompt_len] = original_inputs["mm_token_type_ids"][i, :prompt_len]
+                padded_mm_token_type_ids[i, -prompt_len:] = original_inputs["mm_token_type_ids"][i, :prompt_len]
             gen_inputs["mm_token_type_ids"] = padded_mm_token_type_ids
 
         # Add vision inputs if present
@@ -338,6 +306,7 @@ class QwenSFTTrainer(Trainer):
         # Setup generation config
         generation_config = GenerationConfig(
             do_sample=False,
+            use_cache=True,
             max_new_tokens=getattr(args, 'generation_max_new_tokens', 512),
             pad_token_id=tokenizer.pad_token_id,
             eos_token_id=tokenizer.eos_token_id,
@@ -360,12 +329,13 @@ class QwenSFTTrainer(Trainer):
 
             # Compute loss using forward pass (optional, for logging)
             with torch.no_grad():
-                outputs = model(**inputs)
+                outputs = model(**self._loss_inputs(inputs))
                 if hasattr(outputs, "loss") and outputs.loss is not None:
                     loss = outputs.loss.detach()
                     # Gather loss across processes
                     loss = self.accelerator.gather(loss.repeat(batch_size))
                     all_losses.append(loss.cpu())
+                del outputs
 
             # Extract prompts and references for each item in batch
             batch_prompt_ids = []
@@ -397,7 +367,7 @@ class QwenSFTTrainer(Trainer):
 
             # Decode generated tokens (excluding prompt)
             for i in range(batch_size):
-                prompt_len = len(batch_prompt_ids[i])
+                prompt_len = gen_inputs["input_ids"].size(1)
                 new_tokens = generated_ids[i][prompt_len:]
                 pred_text = tokenizer.decode(new_tokens, skip_special_tokens=True)
                 all_predictions.append(pred_text)
