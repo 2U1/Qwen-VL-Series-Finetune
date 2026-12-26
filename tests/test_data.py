@@ -162,3 +162,44 @@ def test_sample_generator_and_label_map(tmp_path, monkeypatch):
     assert module["samples_per_class"] == [1, 1, 1]
     assert module["train_dataset"].label_map["blue"] == 1
     assert cls_dataset.CLASS_2_ID == {"A": 0, "B": 1}
+
+
+def test_generation_metrics_ignore_repeated_tail(tmp_path):
+    from torch.utils.data import DataLoader
+    from transformers import AutoModelForImageTextToText
+
+    from conftest import tiny_config
+    from dataset.sft_dataset import DataCollatorForSupervisedDataset
+    from params import TrainingArguments
+    from trainer import QwenSFTTrainer
+
+    tokenizer = TokenizersBackend(
+        tokenizer_object=Tokenizer(models.WordLevel({str(i): i for i in range(128)}, unk_token="3")),
+        pad_token="0", eos_token="2",
+    )
+    rows = [
+        dict(input_ids=torch.tensor([1, 4, i]), labels=torch.tensor([-100, -100, i]),
+             mm_token_type_ids=torch.zeros(3, dtype=torch.long))
+        for i in (7, 8, 9)
+    ]
+    args = TrainingArguments(
+        output_dir=str(tmp_path), use_cpu=True, use_liger_kernel=False, report_to="none",
+        prediction_loss_only=False, generation_max_new_tokens=1,
+    )
+    trainer = QwenSFTTrainer(
+        model=AutoModelForImageTextToText.from_config(tiny_config("qwen3_vl")),
+        args=args, processing_class=SimpleNamespace(tokenizer=tokenizer),
+        compute_metrics=lambda pred: {"count": len(pred.predictions)},
+    )
+
+    def evaluate(indices):
+        loader = DataLoader(rows, sampler=indices, batch_size=4, collate_fn=DataCollatorForSupervisedDataset(0))
+        return trainer.evaluation_loop(trainer.accelerator.prepare(loader), "Evaluation")
+
+    reference = evaluate([0, 1, 2])
+    # Reproduce the last global batch of two ranks with two examples each.
+    padded = evaluate([0, 1, 2, 0])
+    assert padded.num_samples == padded.metrics["eval_count"] == 3
+    assert padded.label_ids == ["7", "8", "9"]
+    assert padded.predictions == reference.predictions
+    assert padded.metrics["eval_loss"] == pytest.approx(reference.metrics["eval_loss"], abs=1e-6)

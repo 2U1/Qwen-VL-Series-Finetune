@@ -327,13 +327,23 @@ class QwenSFTTrainer(AdapterCheckpointMixin, Trainer):
             batch_labels = inputs["labels"]
             batch_size = batch_input_ids.shape[0]
 
-            # Compute loss using forward pass (optional, for logging)
+            # Accelerate may repeat examples to fill the last distributed batch.
+            # A partly filled rank must exclude these labels before averaging.
+            loss_inputs = inputs
+            state = self.accelerator.gradient_state
+            if state.end_of_dataloader and state.remainder > 0:
+                local_count = state.remainder - self.accelerator.process_index * batch_size
+                if 0 < local_count < batch_size:
+                    labels = batch_labels.clone()
+                    labels[local_count:] = IGNORE_INDEX
+                    loss_inputs = {**inputs, "labels": labels}
+
             with torch.no_grad():
-                outputs = model(**self._loss_inputs(inputs))
+                outputs = model(**self._loss_inputs(loss_inputs))
                 if hasattr(outputs, "loss") and outputs.loss is not None:
                     loss = outputs.loss.detach()
-                    # Gather loss across processes
-                    loss = self.accelerator.gather(loss.repeat(batch_size))
+                    # Fully padded ranks still run the forward pass, but contribute no loss.
+                    loss = self.accelerator.gather_for_metrics(loss.repeat(batch_size))
                     all_losses.append(loss.cpu())
                 del outputs
 
@@ -366,23 +376,21 @@ class QwenSFTTrainer(AdapterCheckpointMixin, Trainer):
                 )
 
             # Decode generated tokens (excluding prompt)
-            for i in range(batch_size):
-                prompt_len = gen_inputs["input_ids"].size(1)
+            pairs = []
+            prompt_len = gen_inputs["input_ids"].size(1)
+            for i, reference in enumerate(batch_references):
                 new_tokens = generated_ids[i][prompt_len:]
                 pred_text = tokenizer.decode(new_tokens, skip_special_tokens=True)
-                all_predictions.append(pred_text)
+                pairs.append((pred_text, reference))
 
-            all_references.extend(batch_references)
+            # Gather each step in dataset order while the final remainder is known.
+            for prediction, reference in self.accelerator.gather_for_metrics(pairs, use_gather_object=True):
+                all_predictions.append(prediction)
+                all_references.append(reference)
 
             # Log progress
             if step % 10 == 0:
                 logger.info(f"  Eval step {step}/{len(dataloader)}")
-
-        # Gather predictions across processes if distributed
-        if self.args.world_size > 1:
-            # For distributed evaluation, we need to gather all predictions
-            all_predictions = self._gather_predictions(all_predictions)
-            all_references = self._gather_predictions(all_references)
 
         # Compute metrics
         eval_prediction = GenerativeEvalPrediction(
@@ -411,23 +419,3 @@ class QwenSFTTrainer(AdapterCheckpointMixin, Trainer):
             metrics=metrics,
             num_samples=len(all_predictions),
         )
-
-    def _gather_predictions(self, predictions: List[str]) -> List[str]:
-        """Gather string predictions across all processes."""
-        import torch.distributed as dist
-
-        if not dist.is_initialized():
-            return predictions
-
-        world_size = dist.get_world_size()
-
-        # Gather all predictions to rank 0
-        gathered = [None] * world_size
-        dist.all_gather_object(gathered, predictions)
-
-        # Flatten the list
-        all_predictions = []
-        for preds in gathered:
-            all_predictions.extend(preds)
-
-        return all_predictions
